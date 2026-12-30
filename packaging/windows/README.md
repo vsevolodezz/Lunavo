@@ -1,6 +1,6 @@
 # Lunavo Windows packaging
 
-The installer uses the NSIS 3.11-compatible template, with a per-user Russian-language wizard, Windows AMD64 guard, optional desktop shortcut, no autorun and explicit-file uninstallation. Existing configuration, cache and saved/offline data are not removed. The installer and application are unsigned.
+The installer uses the NSIS 3.11-compatible template, with a per-user Russian-language wizard, Windows AMD64 guard, optional desktop shortcut and explicit-file uninstallation. The interactive finish page offers a checked-by-default «Запустить Lunavo» checkbox; silent setup never launches the app. A new desktop shortcut is selected by default unless the user previously unchecked it. Unchecking the component prevents creation of a new shortcut; existing shortcuts are left unchanged, including those created manually. Existing configuration, cache and saved/offline data are not removed. The installer and application are unsigned.
 
 Use the release build script on Windows with Python 3 and 7-Zip, optionally NSIS:
 ```powershell

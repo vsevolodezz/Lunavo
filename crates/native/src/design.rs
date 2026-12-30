@@ -84,9 +84,9 @@ pub fn icon(ui: &mut Ui, name: &str, hint: &str) -> bool {
         );
         return response.on_hover_text(hint).clicked();
     }
-    ui.add_sized([32., 32.], Button::new(symbol(name, 21.)).frame(false))
-        .on_hover_text(hint)
-        .clicked()
+    let response = ui.add_sized([32., 32.], Button::new(symbol(name, 21.)).frame(false));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
+    response.on_hover_text(hint).clicked()
 }
 
 pub fn toggle_icon(ui: &mut Ui, name: &str, hint: &str, selected: bool) -> bool {

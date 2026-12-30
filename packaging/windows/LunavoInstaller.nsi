@@ -39,6 +39,9 @@ BrandingText "Lunavo"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\lunavo.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Запустить Lunavo"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchLunavo
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -153,6 +156,7 @@ Function .onInit
   SetRegView 64
   ; Fixed per-user install location; never use an arbitrary command-line path.
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Lunavo"
+  Call RestoreDesktopShortcutChoice
 FunctionEnd
 
 Function un.onInit
@@ -209,15 +213,50 @@ Section "Lunavo (обязательно)" Core
   WriteRegDWORD HKCU "${ARP}" "EstimatedSize" 155000
 SectionEnd
 
-Section /o "Ярлык на рабочем столе" DesktopLink
+Section "Ярлык на рабочем столе" DesktopLink
   SetOutPath "$INSTDIR"
-  CreateShortcut "$DESKTOP\Lunavo.lnk" "$INSTDIR\lunavo.exe" "" "$INSTDIR\lunavo.exe"
-  WriteRegDWORD HKCU "${ARP}" "DesktopShortcut" 1
+  ; Keep an existing shortcut (including one made manually) as-is.
+  ${IfNot} ${FileExists} "$DESKTOP\Lunavo.lnk"
+    ClearErrors
+    CreateShortcut "$DESKTOP\Lunavo.lnk" "$INSTDIR\lunavo.exe" "" "$INSTDIR\lunavo.exe"
+    ${IfNot} ${Errors}
+      WriteRegDWORD HKCU "${ARP}" "DesktopShortcut" 1
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
 SectionEnd
+
+Function RestoreDesktopShortcutChoice
+  ; The new default is selected. Restore only an explicit previous opt-out.
+  ClearErrors
+  ReadRegDWORD $0 HKCU "${ARP}" "DesktopShortcutSelected"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 = 0
+    !insertmacro UnselectSection ${DesktopLink}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+Function .onInstSuccess
+  ; Save the selected option independently of installer ownership of the link.
+  ${If} ${SectionIsSelected} ${DesktopLink}
+    WriteRegDWORD HKCU "${ARP}" "DesktopShortcutSelected" 1
+  ${Else}
+    WriteRegDWORD HKCU "${ARP}" "DesktopShortcutSelected" 0
+  ${EndIf}
+FunctionEnd
+
+Function LaunchLunavo
+  IfSilent done
+  IfFileExists "$INSTDIR\lunavo.exe" 0 done
+  SetOutPath "$INSTDIR"
+  Exec '"$INSTDIR\lunavo.exe"'
+done:
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Приложение Lunavo, необходимые библиотеки и лицензии."
-  !insertmacro MUI_DESCRIPTION_TEXT ${DesktopLink} "Добавляет ярлык Lunavo на рабочий стол."
+  !insertmacro MUI_DESCRIPTION_TEXT ${DesktopLink} "Создаёт ярлык Lunavo. Существующий ярлык сохраняется."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"

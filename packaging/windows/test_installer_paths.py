@@ -29,6 +29,36 @@ class InstallerPaths(unittest.TestCase):
             with self.subTest(version=version):
                 self.check_paths(template.replace("${VERSION}", version), version)
 
+    def test_interactive_finish_launch_and_desktop_option(self):
+        script = TEMPLATE.read_text(encoding="utf-8-sig")
+        page = script.split("!insertmacro MUI_PAGE_INSTFILES", 1)[1].split(
+            "!insertmacro MUI_PAGE_FINISH", 1)[0]
+        self.assertIn(r'!define MUI_FINISHPAGE_RUN "$INSTDIR\lunavo.exe"', page)
+        self.assertIn('!define MUI_FINISHPAGE_RUN_TEXT "Запустить Lunavo"', page)
+        self.assertIn("!define MUI_FINISHPAGE_RUN_FUNCTION LaunchLunavo", page)
+        self.assertNotIn("MUI_FINISHPAGE_RUN_NOTCHECKED", page)
+        launch = script.split("Function LaunchLunavo", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertLess(launch.index("IfSilent done"), launch.index("Exec "))
+        self.assertIn(r"""Exec '"$INSTDIR\lunavo.exe"'""", launch)
+
+        # A normal section is selected and editable by default, unlike Section /o.
+        section = script.split('Section "Ярлык на рабочем столе" DesktopLink', 1)[1].split(
+            "SectionEnd", 1)[0]
+        self.assertNotIn("SectionIn RO", section)
+        self.assertIn(r'${IfNot} ${FileExists} "$DESKTOP\Lunavo.lnk"', section)
+        self.assertLess(section.index("FileExists"), section.index("CreateShortcut"))
+        self.assertNotIn("Delete ", section)
+        restore = script.split("Function RestoreDesktopShortcutChoice", 1)[1].split(
+            "FunctionEnd", 1)[0]
+        self.assertIn('ReadRegDWORD $0 HKCU "${ARP}" "DesktopShortcutSelected"', restore)
+        self.assertIn("${AndIf} $0 = 0", restore)
+        self.assertIn("!insertmacro UnselectSection ${DesktopLink}", restore)
+        success = script.split("Function .onInstSuccess", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn("${SectionIsSelected} ${DesktopLink}", success)
+        for value in (0, 1):
+            self.assertIn(f'WriteRegDWORD HKCU "${{ARP}}" "DesktopShortcutSelected" {value}', success)
+        self.assertNotIn("Exec ", success)
+
     def check_paths(self, script, version):
         expected = {p.replace("${VERSION}", version) for p in EXPECTED}
         operands = re.findall(r'^\s*File "([^"]+)"\s*$', script, re.M)

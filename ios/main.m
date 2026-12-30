@@ -414,6 +414,28 @@ static void symbolView(UIView *parent, CGRect frame, NSString *symbol, int color
   v.contentMode = UIViewContentModeScaleAspectFit;
   v.tintColor = rgb(color);
 }
+@interface LunavoLyricsGlyph : UIView
+@end
+@implementation LunavoLyricsGlyph
+- (void)drawRect:(CGRect)dirty {
+  // Shared lyrics motif: a single eighth note and three text lines.
+  double s=self.bounds.size.width/24;
+  [self.tintColor setStroke];
+  UIBezierPath *path=[UIBezierPath bezierPath];path.lineWidth=1.8*s;path.lineCapStyle=path.lineJoinStyle=1;
+  [path moveToPoint:(CGPoint){8*s,17*s}];[path addLineToPoint:(CGPoint){8*s,4*s}];
+  [path addLineToPoint:(CGPoint){12*s,7*s}];
+  for(int i=0;i<3;i++){
+    double y=(10+4*i)*s;[path moveToPoint:(CGPoint){13*s,y}];[path addLineToPoint:(CGPoint){(i==2?19:22)*s,y}];
+  }
+  [path stroke];
+  UIBezierPath *head=[UIBezierPath bezierPath];head.lineWidth=4.2*s;head.lineCapStyle=1;
+  [head moveToPoint:(CGPoint){4.5*s,18.3*s}];[head addLineToPoint:(CGPoint){6.7*s,17.4*s}];[head stroke];
+}
+@end
+static void lyricsGlyph(UIView *parent,CGRect frame,int color){
+  LunavoLyricsGlyph *v=[LunavoLyricsGlyph new];v.frame=frame;v.tintColor=rgb(color);
+  v.opaque=0;v.userInteractionEnabled=0;v.isAccessibilityElement=0;[parent addSubview:v];
+}
 static UIImage *controlImage(NSString *name,double height){
   double point=height*.46;
   if(point>34)point=34;
@@ -1360,8 +1382,17 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if (cell > 105) cell = 105;
     for (NSInteger i = 0; i < 2; i++) {
       UIButton *b = [self button:self.view rect:R(width-16-(2-i)*cell,y,cell-3,44)
-                       title:titles[i] action:@selector(panel:)
+                       title:i==0?nil:titles[i] action:@selector(panel:)
                         fill:page == pages[i] ? LunavoAccent : LunavoPanel];
+      if(i==0){
+        int ink=page==Lyrics?LunavoOnAccent:LunavoInk;
+        double x=(cell-3-66)/2;
+        lyricsGlyph(b,R(x,13,18,18),ink);
+        UILabel *caption=label(b,R(x+22,0,44,44),titles[i],15,ink);
+        caption.font=[UIFont systemFontOfSize:15 weight:.35];caption.textAlignment=1;
+        caption.adjustsFontSizeToFitWidth=1;caption.minimumScaleFactor=.78;caption.isAccessibilityElement=0;
+        b.accessibilityLabel=@"Текст песни";
+      }
       b.tag = pages[i];
       if(page==pages[i])b.accessibilityTraits|=UIAccessibilityTraitSelected;
     }
@@ -1997,7 +2028,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
         card.backgroundColor=rgb(LunavoPanel);rounded(card,22);[body addSubview:card];
         UIView *tile=[UIView new];tile.frame=R((g.w-56)/2,22,56,56);
         tile.backgroundColor=rgb(LunavoAccentCard);rounded(tile,18);[card addSubview:tile];
-        symbolView(tile,R(14,14,28,28),@"textformat",LunavoOnAccentCard);
+        lyricsGlyph(tile,R(14,14,28,28),LunavoOnAccentCard);
         NSString *title=state==LyricIdle?@"Начните воспроизведение":state==LyricOffline?@"Текст недоступен офлайн":@"Текст не найден";
         UILabel *heading=label(card,R(10,88,g.w-20,48),title,20,LunavoInk);
         heading.numberOfLines=2;heading.textAlignment=1;heading.adjustsFontSizeToFitWidth=1;heading.minimumScaleFactor=.82;

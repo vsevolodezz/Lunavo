@@ -140,7 +140,7 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
                 }
             }
             result is LyricsState.Missing && result.query == query -> EmptyState(
-                icon = "title", title = "Текст не найден", text = "", shape = Shapes.Flower6,
+                icon = "lyrics", title = "Текст не найден", text = "", shape = Shapes.Flower6,
                 actionText = "Повторить", onAction = { request(true) },
             )
             else -> LoadingIndicator(Modifier.size(56.dp))

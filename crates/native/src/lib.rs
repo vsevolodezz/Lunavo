@@ -738,12 +738,11 @@ impl eframe::App for App {
                             (Page::Likes, "favorite", "Мне нравится"),
                             (Page::Search, "search", "Поиск"),
                             (Page::Queue, "queue_music", "Очередь"),
-                            (Page::Lyrics, "lyrics", "Текст"),
+                            (Page::Lyrics, "lyrics", "Текст песни"),
                             (Page::Settings, "settings", "Настройки"),
                         ] {
                             let active = self.page == page;
-                            if ui
-                                .add_sized(
+                            let response = ui.add_sized(
                                     [w, 43.],
                                     Button::new(symbol(name, 22.).color(if active {
                                         self.p.on
@@ -756,10 +755,9 @@ impl eframe::App for App {
                                     } else {
                                         self.p.panel
                                     }),
-                                )
-                                .on_hover_text(label)
-                                .clicked()
-                            {
+                                );
+                            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                            if response.on_hover_text(label).clicked() {
                                 self.go(page)
                             }
                         }

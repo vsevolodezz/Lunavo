@@ -73,10 +73,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -346,7 +348,20 @@ fun NowPlaying(
                     Spacer(Modifier.weight(1f))
                     PillChoices(listOf("lyrics" to "Текст", "queue" to if (narrow) "Далее" else "Очередь"), tab,
                         { chosen -> onTab(if (tab == chosen) "" else chosen) }, columns = 2,
-                        modifier = Modifier.width(if (narrow) 160.dp else 208.dp))
+                        modifier = Modifier.width(if (narrow) 160.dp else 208.dp),
+                        labelContent = { key, title, tint ->
+                            val lyrics = key == "lyrics"
+                            Row(
+                                if (lyrics) Modifier.clearAndSetSemantics { contentDescription = "Текст песни" } else Modifier,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (lyrics) Symbol("lyrics", size = 22.dp, tint = tint)
+                                if (!lyrics || !narrow) Text(title, style = MaterialTheme.typography.labelLarge,
+                                    color = tint, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        },
+                    )
                 }
                 // Общая анимация экрана и темы остаётся прежней.
                 AnimatedContent(

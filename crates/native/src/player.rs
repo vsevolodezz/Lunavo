@@ -3,6 +3,126 @@ use std::f32::consts::TAU;
 
 const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензуры";
 
+const CONTROL_GAP: f32 = 4.;
+const CONTROL_SIZE: f32 = 32.;
+const DOCK_HEIGHT: f32 = 48.;
+const VOLUME_FIXED_WIDTH: f32 = CONTROL_SIZE + 48. + 2. * CONTROL_GAP;
+
+/// Reserve all three transport groups before laying out any widget. In
+/// particular, the two-line metadata may not move the trailing controls.
+struct TransportRow {
+    playback: Rect,
+    cover: Option<Rect>,
+    track: Rect,
+    actions: Rect,
+    volume: Option<Rect>,
+}
+impl TransportRow {
+    fn new(row: Rect, has_track: bool) -> Self {
+        let width = row.width();
+        let mid = row.center().y;
+        let cell = |x, w| Rect::from_center_size(pos2(x + w / 2., mid), vec2(w, row.height()));
+        let full = width > 700.;
+        let buttons = if full { 4. } else { 2. };
+        let playback = cell(row.left(), 46. + buttons * (CONTROL_SIZE + CONTROL_GAP));
+        let mut left = playback.right() + CONTROL_GAP;
+        let cover = (width > 445.).then(|| {
+            let r = cell(left, 46.);
+            left = r.right() + CONTROL_GAP;
+            r
+        });
+        let mut right = row.right();
+        let volume = (width > 850.).then(|| {
+            let w = 118. + VOLUME_FIXED_WIDTH;
+            let r = cell(right - w, w);
+            right = r.left() - CONTROL_GAP;
+            r
+        });
+        let count = if width > 550. { if has_track { 4. } else { 3. } } else { 1. };
+        let actions_width = count * CONTROL_SIZE + (count - 1.) * CONTROL_GAP;
+        let actions = cell(right - actions_width, actions_width);
+        right = actions.left() - CONTROL_GAP;
+        let track = cell(left, (right - left).max(0.));
+        Self { playback, cover, track, actions, volume }
+    }
+}
+
+fn dock_cell(ui: &mut Ui, id: &'static str, rect: Rect) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect)
+        .layout(Layout::left_to_right(Align::Center)));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child.spacing_mut().item_spacing.x = CONTROL_GAP;
+    child.spacing_mut().button_padding = vec2(4., 4.);
+    child.spacing_mut().interact_size = Vec2::splat(CONTROL_SIZE);
+    child
+}
+
+#[test]
+fn transport_row_keeps_groups_centered_and_nonoverlapping() {
+    // Includes both sides of each responsive breakpoint and the min-size desktop dock.
+    for width in [314., 400., 445., 446., 550., 551., 700., 701., 850., 851., 1200., 1820.] {
+        for has_track in [false, true] {
+            let row = Rect::from_min_size(pos2(13., 7.), vec2(width, DOCK_HEIGHT));
+            let cells = TransportRow::new(row, has_track);
+            let groups = [Some(cells.playback), cells.cover, Some(cells.track),
+                Some(cells.actions), cells.volume].into_iter().flatten().collect::<Vec<_>>();
+            for group in &groups {
+                assert!(row.contains_rect(*group));
+                assert_eq!(group.center().y, row.center().y);
+                assert!(group.width() > 0.);
+            }
+            assert!(cells.track.width() >= 48., "width={width}, track={:?}", cells.track);
+            for pair in groups.windows(2) {
+                assert!(pair[0].right() + CONTROL_GAP <= pair[1].left() + 0.01);
+            }
+            assert_eq!(groups.last().unwrap().right(), row.right());
+        }
+    }
+}
+
+#[test]
+fn transport_cells_keep_actual_egui_widgets_on_same_axis() {
+    for width in [314., 551., 701., 851., 1820.] {
+        let ctx = Context::default();
+        fonts(&ctx);
+        for dpi in [1., 1.25, 2.] {
+            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 16., 100.))), ..Default::default() };
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let (row, _) = ui.allocate_exact_size(vec2(width, DOCK_HEIGHT), Sense::hover());
+                    let cells = TransportRow::new(row, true);
+                    let mut playback = dock_cell(ui, "test-playback", cells.playback);
+                    if width > 700. {
+                        let r = playback.add_sized([32.,32.], Button::new(symbol("shuffle",21.)).frame(false)).rect;
+                        assert!((r.center().y - row.center().y).abs() <= 1.);
+                    }
+                    let (r, _) = playback.allocate_exact_size(Vec2::splat(32.), Sense::click());
+                    assert!((r.center().y - row.center().y).abs() <= 1.);
+                    let (r, _) = playback.allocate_exact_size(Vec2::splat(46.), Sense::click());
+                    assert!((r.center().y - row.center().y).abs() <= 1.);
+                    let mut actions = dock_cell(ui, "test-actions", cells.actions);
+                    let glyphs: &[&str] = if width > 550. { &["favorite", "lyrics", "queue_music", "collapse_content"] } else { &["collapse_content"] };
+                    for name in glyphs {
+                        let r = actions.add_sized([32.,32.], Button::new(symbol(name,21.)).frame(false)).rect;
+                        assert!((r.center().y - row.center().y).abs() <= 1.);
+                        assert!(cells.actions.expand(1.).contains_rect(r));
+                    }
+                    if let Some(volume) = cells.volume {
+                        let rail_rect = Rect::from_min_size(pos2(volume.left() + 36., row.top()),
+                            vec2(118., row.height()));
+                        let mut rail = dock_cell(ui, "test-rail", rail_rect);
+                        rail.spacing_mut().slider_width = 118.;
+                        let mut value = 0.3;
+                        let r = rail.add(Slider::new(&mut value, 0.0..=1.).show_value(false)).rect;
+                        assert!((r.center().y - row.center().y).abs() <= 1.);
+                    }
+                });
+            });
+        }
+    }
+}
+
 fn lyrics_message(
     same: bool,
     status: ym_services::LyricsStatus,
@@ -516,151 +636,96 @@ impl App {
     }
     pub fn transport(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
         let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            vec2(width, 46.),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                ui.spacing_mut().button_padding = vec2(4., 4.);
-                self.controls(ui, now, width > 700.);
-                if width > 445.
-                    && self
-                        .art
-                        .draw(ui, &now.cover_file, 46., self.p)
-                        .on_hover_text("Сейчас играет")
-                        .clicked()
-                {
-                    self.go(Page::Playing)
+        let (row, _) = ui.allocate_exact_size(vec2(width, DOCK_HEIGHT), Sense::hover());
+        let cells = TransportRow::new(row, now.track.is_some());
+        self.controls(&mut dock_cell(ui, "transport-playback", cells.playback), now, width > 700.);
+        if let Some(cover) = cells.cover {
+            let mut cell = dock_cell(ui, "transport-cover", cover);
+            if self.art.draw(&mut cell, &now.cover_file, 46., self.p)
+                .on_hover_text("Сейчас играет").clicked()
+            {
+                self.go(Page::Playing);
+            }
+        }
+        let title = now.track.as_ref().map(|t| {
+            if t.artists.trim().is_empty() {
+                t.title.trim().to_owned()
+            } else {
+                format!("{}  ·  {}", t.title.trim(), t.artists.trim())
+            }
+        }).unwrap_or_else(|| "Выберите трек".into());
+        let track = cells.track;
+        let title_row = Rect::from_min_size(
+            pos2(track.left(), track.center().y - 19.), vec2(track.width(), 20.));
+        let mut left = title_row.left();
+        let mut right = title_row.right();
+        let replaced = now.codec == "S3" && now.error_text.is_empty()
+            && now.track.is_some() && !now.buffering;
+        if replaced && track.width() >= 180. {
+            let badge = Rect::from_min_size(title_row.min, vec2(74., title_row.height()));
+            dock_cell(ui, "transport-source", badge)
+                .label(RichText::new("Заменено").size(12.).strong().color(self.p.accent))
+                .on_hover_text(REPLACEMENT_TOOLTIP);
+            left = badge.right() + CONTROL_GAP;
+        }
+        if right - left > 235. && now.duration_ms > 0 {
+            ui.painter().text(
+                title_row.right_center(), Align2::RIGHT_CENTER,
+                format!("{} / {}", clock(now.position_ms), clock(now.duration_ms)),
+                FontId::proportional(12.), self.p.muted,
+            );
+            right -= 107.;
+        }
+        let title_rect = Rect::from_min_max(pos2(left, title_row.top()), pos2(right.max(left), title_row.bottom()));
+        let mut title_cell = dock_cell(ui, "transport-title", title_rect);
+        title_cell.spacing_mut().interact_size.y = title_row.height();
+        if title_cell.add(
+            Label::new(RichText::new(&title).strong()).halign(Align::Min)
+                .truncate().sense(Sense::click()),
+        ).on_hover_text(&title).clicked() {
+            self.go(Page::Playing);
+        }
+        let progress_rect = Rect::from_min_size(
+            pos2(track.left() + 2., track.center().y + 3.), vec2((track.width() - 4.).max(0.), 16.));
+        let mut progress = dock_cell(ui, "transport-progress", progress_rect);
+        // Keep the 4-point handle whole at both ends of the seek bar.
+        progress.set_clip_rect(ui.clip_rect().intersect(progress_rect.expand2(vec2(2., 0.))));
+        self.progress(&mut progress, now);
+
+        let mut actions = dock_cell(ui, "transport-actions", cells.actions);
+        if width > 550. {
+            if let Some(t) = &now.track {
+                let liked = self.smoke || self.s.library.is_liked(&t.track_id);
+                if actions.add_sized(
+                    [32., 32.],
+                    Button::new(heart(liked, 22.).color(if liked { self.p.accent } else { self.p.ink }))
+                        .frame(false),
+                ).on_hover_text(if liked { "Убрать из любимых" } else { "Добавить в любимые" }).clicked() {
+                    self.s.library.toggle_like(t.clone());
                 }
-                let right = if width > 850. {
-                    if now.track.is_some() { 364. } else { 328. }
-                } else if width > 550. {
-                    if now.track.is_some() { 150. } else { 112. }
-                } else {
-                    40.
-                };
-                let text_width = (ui.available_width() - right).max(48.);
-                ui.allocate_ui_with_layout(
-                    vec2(text_width, 45.),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_max_width(text_width);
-                        ui.spacing_mut().item_spacing.y = 1.;
-                        let title = now
-                            .track
-                            .as_ref()
-                            .map(|t| {
-                                if t.artists.trim().is_empty() {
-                                    t.title.trim().to_owned()
-                                } else {
-                                    format!("{}  ·  {}", t.title.trim(), t.artists.trim())
-                                }
-                            })
-                            .unwrap_or_else(|| "Выберите трек".into());
-                        ui.horizontal(|ui| {
-                            let replaced = now.codec == "S3"
-                                && now.error_text.is_empty()
-                                && now.track.is_some()
-                                && !now.buffering;
-                            if replaced && text_width >= 180. {
-                                ui.label(
-                                    RichText::new("Заменено")
-                                        .size(12.)
-                                        .strong()
-                                        .color(self.p.accent),
-                                )
-                                .on_hover_text(REPLACEMENT_TOOLTIP);
-                            }
-                            let text_width = text_width
-                                - if replaced && text_width >= 180. {
-                                    78.
-                                } else {
-                                    0.
-                                };
-                            let timed = text_width > 235. && now.duration_ms > 0;
-                            let width = if timed { text_width - 107. } else { text_width };
-                            if ui
-                                .allocate_ui_with_layout(
-                                    vec2(width, 20.),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(width);
-                                        ui.add(
-                                            Label::new(RichText::new(&title).strong())
-                                                .halign(Align::Min)
-                                                .truncate()
-                                                .sense(Sense::click()),
-                                        )
-                                    },
-                                )
-                                .inner
-                                .on_hover_text(&title)
-                                .clicked()
-                            {
-                                self.go(Page::Playing);
-                            }
-                            if timed {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} / {}",
-                                            clock(now.position_ms),
-                                            clock(now.duration_ms)
-                                        ))
-                                        .size(12.)
-                                        .color(self.p.muted),
-                                    );
-                                });
-                            }
-                        });
-                        self.progress(ui, now);
-                    },
-                );
-                if width > 550. {
-                    if let Some(t) = &now.track {
-                        let liked = self.smoke || self.s.library.is_liked(&t.track_id);
-                        if ui
-                            .add_sized(
-                                [32., 32.],
-                                Button::new(heart(liked, 22.).color(if liked {
-                                    self.p.accent
-                                } else {
-                                    self.p.ink
-                                }))
-                                .frame(false),
-                            )
-                            .on_hover_text(if liked {
-                                "Убрать из любимых"
-                            } else {
-                                "Добавить в любимые"
-                            })
-                            .clicked()
-                        {
-                            self.s.library.toggle_like(t.clone())
-                        }
-                    }
-                    if icon(ui, "lyrics", if cfg!(target_os = "macos") { "Показать или скрыть текст песни · Cmd+L" } else { "Показать или скрыть текст песни · Ctrl+L" })
-                    {
-                        self.go(Page::Lyrics)
-                    }
-                    if icon(ui, "queue_music", "Открыть очередь воспроизведения")
-                    {
-                        self.go(Page::Queue)
-                    }
-                }
-                if icon(ui, "collapse_content", "Перейти в мини-плеер") {
-                    self.enter_mini(ui.ctx());
-                }
-                if width > 850. {
-                    self.volume(ui, now, 118.);
-                }
-            },
-        );
-        if width <= 850. {
-            ui.horizontal(|ui| self.volume(ui, now, (width - 114.).max(60.)));
+            }
+            if icon(&mut actions, "lyrics", if cfg!(target_os = "macos") { "Текст песни · Cmd+L" } else { "Текст песни · Ctrl+L" }) {
+                self.go(Page::Lyrics)
+            }
+            if icon(&mut actions, "queue_music", "Открыть очередь воспроизведения") {
+                self.go(Page::Queue)
+            }
+        }
+        if icon(&mut actions, "collapse_content", "Перейти в мини-плеер") {
+            self.enter_mini(ui.ctx());
+        }
+        if let Some(volume) = cells.volume {
+            self.volume(&mut dock_cell(ui, "transport-volume", volume), now, 118.);
+        } else {
+            ui.horizontal(|ui| self.volume(ui, now, (width - VOLUME_FIXED_WIDTH).max(42.)));
         }
     }
     fn volume(&self, ui: &mut Ui, now: &PlayerSnapshot, width: f32) {
+        let width = width.min((ui.available_width() - VOLUME_FIXED_WIDTH).max(0.));
+        let (row, _) = ui.allocate_exact_size(vec2(width + VOLUME_FIXED_WIDTH, 32.), Sense::hover());
+        let mute = Rect::from_min_size(row.min, Vec2::splat(CONTROL_SIZE));
+        let rail_rect = Rect::from_min_size(pos2(mute.right() + CONTROL_GAP, row.top()), vec2(width, row.height()));
+        let percent = Rect::from_min_size(pos2(rail_rect.right() + CONTROL_GAP, row.top()), vec2(48., row.height()));
         let key = Id::new("last-audible");
         let mut v = now.volume;
         if v > 0. {
@@ -668,7 +733,7 @@ impl App {
         }
         let before = v;
         if icon(
-            ui,
+            &mut dock_cell(ui, "volume-mute", mute),
             if v == 0. {
                 "volume_off"
             } else if v < 0.5 {
@@ -688,20 +753,15 @@ impl App {
                 ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(0.5)
             };
         }
-        ui.spacing_mut().slider_width = width;
-        let slider = ui
-            .scope(|ui| {
-                ui.set_opacity(0.);
-                ui.add(
-                    Slider::new(&mut v, 0.0..=1.)
-                        .step_by(0.01)
-                        .show_value(false)
-                        .handle_shape(eframe::egui::style::HandleShape::Rect {
-                            aspect_ratio: 0.48,
-                        }),
-                )
-            })
-            .inner;
+        let mut slider_ui = dock_cell(ui, "volume-rail", rail_rect);
+        slider_ui.spacing_mut().slider_width = width;
+        slider_ui.set_opacity(0.);
+        let slider = slider_ui.add(
+            Slider::new(&mut v, 0.0..=1.)
+                .step_by(0.01)
+                .show_value(false)
+                .handle_shape(eframe::egui::style::HandleShape::Rect { aspect_ratio: 0.48 }),
+        );
         if slider.hovered() && self.page != Page::Mini {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll != 0. {
@@ -709,7 +769,7 @@ impl App {
             }
         }
         let rail = slider.rect.shrink2(vec2(5., 0.));
-        let y = rail.center().y;
+        let y = row.center().y;
         let x = rail.left() + rail.width() * v as f32;
         let painter = ui.painter();
         if x > rail.left() + 5. {
@@ -735,13 +795,9 @@ impl App {
         if v != before {
             self.s.settings.set(K::Volume, V::Float(v));
         }
-        ui.add_sized(
-            [48., 26.],
-            Label::new(
-                RichText::new(format!("{:.0}%", v * 100.))
-                    .strong()
-                    .color(self.p.ink),
-            ),
+        dock_cell(ui, "volume-percent", percent).add_sized(
+            percent.size(), Label::new(RichText::new(format!("{:.0}%", v * 100.)).strong().color(self.p.ink))
+                .halign(Align::Center),
         );
     }
     fn mini_menu(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
@@ -889,15 +945,12 @@ impl App {
                 });
             });
         }
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), 46.),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                self.controls(ui, now, false);
-                self.volume(ui, now, (ui.available_width() - 100.).clamp(42., 150.));
-            },
-        );
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), DOCK_HEIGHT), Sense::hover());
+        let playback = Rect::from_min_size(row.min, vec2(118., row.height()));
+        self.controls(&mut dock_cell(ui, "mini-playback", playback), now, false);
+        let volume = Rect::from_min_max(pos2(playback.right() + CONTROL_GAP, row.top()), row.max);
+        self.volume(&mut dock_cell(ui, "mini-volume", volume), now,
+            (volume.width() - VOLUME_FIXED_WIDTH).clamp(42., 150.));
         self.progress(ui, now);
     }
     pub fn lyrics(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool) {

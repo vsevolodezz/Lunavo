@@ -4,6 +4,7 @@ import android.content.res.AssetManager
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
@@ -15,7 +16,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
@@ -44,6 +49,24 @@ fun Symbol(
     filled: Boolean = false,
     tint: Color = LocalContentColor.current,
 ) {
+    if (name == "lyrics") {
+        Canvas(modifier.size(size)) {
+            val unit = this.size.minDimension / 24f
+            fun point(x: Float, y: Float) = Offset(x * unit, y * unit)
+            val stroke = 1.8f * unit
+            drawOval(tint, topLeft = point(2f, 15f), size = Size(6.6f * unit, 4.8f * unit))
+            drawLine(tint, point(8f, 17f), point(8f, 5f), strokeWidth = stroke, cap = StrokeCap.Round)
+            val flag = Path().apply {
+                moveTo(8f * unit, 5f * unit)
+                cubicTo(8f * unit, 6.5f * unit, 11.5f * unit, 6f * unit, 11.5f * unit, 9f * unit)
+            }
+            drawPath(flag, tint, style = Stroke(width = stroke, cap = StrokeCap.Round))
+            drawLine(tint, point(14f, 7f), point(22f, 7f), strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(tint, point(14f, 12f), point(22f, 12f), strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(tint, point(14f, 17f), point(19f, 17f), strokeWidth = stroke, cap = StrokeCap.Round)
+        }
+        return
+    }
     val assets = LocalContext.current.assets
     val glyph = remember(name) { Symbols.glyph(assets, name) }
     val ink = remember(name, filled) { Symbols.inkShift(assets, glyph, filled) }

@@ -335,7 +335,14 @@ fun RoundPlayButton(playing: Boolean, onClick: () -> Unit, modifier: Modifier = 
 
 /** Небольшие независимые пилюли на общей сетке, как в iOS. */
 @Composable
-fun PillChoices(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit, columns: Int, modifier: Modifier = Modifier) {
+fun PillChoices(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    columns: Int,
+    modifier: Modifier = Modifier,
+    labelContent: (@Composable (key: String, title: String, tint: Color) -> Unit)? = null,
+) {
     val colors = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         options.chunked(columns.coerceAtLeast(1)).forEach { group ->
@@ -346,7 +353,9 @@ fun PillChoices(options: List<Pair<String, String>>, selected: String, onSelect:
                     Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp)).background(fill)
                         .selectable(active, role = Role.RadioButton, onClick = { onSelect(key) }).padding(horizontal = 8.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center) {
-                        Text(title, style = MaterialTheme.typography.labelLarge, color = if (active) colors.onPrimary else colors.onSurface,
+                        val tint = if (active) colors.onPrimary else colors.onSurface
+                        if (labelContent != null) labelContent(key, title, tint)
+                        else Text(title, style = MaterialTheme.typography.labelLarge, color = tint,
                             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
