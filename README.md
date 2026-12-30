@@ -51,11 +51,30 @@ Workflow [Lunavo macOS](.github/workflows/macos.yml) собирает отдел
 
 ## Интерфейс
 
-Снимки интерфейса настольной Lunavo 0.4.0 получены настоящим рендерером egui на Linux (EGL/Mesa) с тестовыми данными, без входа в аккаунт.
+Реальные снимки из тестовых запусков Lunavo с демонстрационными данными и синтетическими обложками, без входа в аккаунт или воспроизведения музыки.
 
-![Моя волна](docs/screenshots/native-wave.png)
+| Android 13 (0.4.3) · эмулятор | iOS (0.4.3) · iPhone Simulator |
+|---|---|
+| <img src="docs/screenshots/0.4.3/android-player.png" width="270" alt="Полноэкранный плеер Lunavo для Android"> | <img src="docs/screenshots/0.4.3/ios-player.png" width="270" alt="Полноэкранный плеер Lunavo для iOS"> |
+| [Меню трека](docs/screenshots/0.4.3/android-menu.png) | [Моя волна](docs/screenshots/0.4.3/ios-wave.png) · [Коллекция](docs/screenshots/0.4.3/ios-collection.png) |
 
-[Эквалайзер](docs/screenshots/native-sound.png) · [Очередь](docs/screenshots/native-dock.png) · [Текст песни](docs/screenshots/native-lyrics.png)
+### Windows (0.4.3)
+
+Настоящий интерфейс egui на Windows CI.
+
+![Плеер Lunavo для Windows](docs/screenshots/0.4.3/windows-playing.png)
+
+[Очередь и мини-плеер](docs/screenshots/0.4.3/windows-dock.png) · [Эквалайзер](docs/screenshots/0.4.3/windows-sound.png)
+
+### macOS (0.4.4)
+
+Интерфейс приложения из DMG, запущенного на macOS 15 (Intel) в CI.
+
+![Плеер Lunavo для macOS](docs/screenshots/0.4.4/macos-playing.png)
+
+[Очередь и мини-плеер](docs/screenshots/0.4.4/macos-dock.png) · [Эквалайзер](docs/screenshots/0.4.4/macos-sound.png)
+
+Снимки получены в [CI 0.4.3](https://github.com/vsevolodezz/Lunavo/actions/runs/52769828988) и [CI macOS 0.4.4](https://github.com/vsevolodezz/Lunavo/actions/runs/52777909777).
 
 ## Значок и iPhone
 
