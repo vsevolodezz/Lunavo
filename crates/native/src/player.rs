@@ -5,7 +5,8 @@ const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензур
 
 const CONTROL_GAP: f32 = 4.;
 const CONTROL_SIZE: f32 = 32.;
-const DOCK_HEIGHT: f32 = 48.;
+const DOCK_HEIGHT: f32 = 54.;
+const MINI_TRANSPORT_HEIGHT: f32 = 48.;
 const VOLUME_FIXED_WIDTH: f32 = CONTROL_SIZE + 48. + 2. * CONTROL_GAP;
 const METADATA_GAP: f32 = 6.;
 
@@ -13,28 +14,55 @@ struct TrackMetadataRow {
     title: Rect,
     badge: Option<Rect>,
     time: Option<Rect>,
+    progress: Rect,
 }
 impl TrackMetadataRow {
     fn new(row: Rect, title_width: f32, badge_width: Option<f32>, time_width: Option<f32>) -> Self {
-        // The title always owns the left edge. Status sits immediately after
-        // the actual title (or its ellipsis), never in a reserved leading slot.
-        let badge_width = badge_width.filter(|_| row.width() >= 180.);
-        let badge_space = badge_width.map_or(0., |w| w + METADATA_GAP);
-        let time_width = time_width.filter(|_| row.width() - badge_space > 235.);
+        // Three independent lines for replacements; ordinary tracks retain a
+        // centered two-line block. The title always begins right after the cover.
+        let badge_width = badge_width.filter(|w| *w <= row.width());
+        let block_height = if badge_width.is_some() { 52. } else { 37. };
+        let top = row.center().y - block_height / 2.;
+        let time_width = time_width.filter(|_| row.width() > 235.);
         let time_space = time_width.map_or(0., |w| w + 2. * METADATA_GAP);
-        let available = (row.width() - badge_space - time_space).max(0.);
-        let title = Rect::from_min_size(row.min, vec2(title_width.min(available), row.height()));
-        let badge = badge_width.map(|w| Rect::from_center_size(
-            pos2(title.right() + METADATA_GAP + w / 2., row.center().y), vec2(w, 16.)));
+        let available = (row.width() - time_space).max(0.);
+        let title = Rect::from_min_size(
+            pos2(row.left(), top), vec2(title_width.min(available), 20.));
+        let badge = badge_width.map(|w| Rect::from_min_size(
+            pos2(row.left(), title.bottom() + 1.), vec2(w, 14.)));
         let time = time_width.map(|w| Rect::from_min_size(
-            pos2(row.right() - w, row.top()), vec2(w, row.height())));
-        Self { title, badge, time }
+            pos2(row.right() - w, top), vec2(w, title.height())));
+        let progress = Rect::from_min_size(
+            pos2(row.left() + 2., badge.unwrap_or(title).bottom() + 1.),
+            vec2((row.width() - 4.).max(0.), 16.));
+        Self { title, badge, time, progress }
     }
 }
 
+#[derive(Clone)]
+struct TitleMarquee {
+    title: String,
+    width: f32,
+    start: f32,
+}
+
+// A short pause at both ends, then an eased return (no discontinuous jump).
+fn marquee_offset(distance: f32, elapsed: f32) -> f32 {
+    if distance <= 0. { return 0.; }
+    let hold = 1.2;
+    let travel = (distance / 28.).max(0.8);
+    let half = hold + travel;
+    let t = elapsed.max(0.).rem_euclid(2. * half);
+    let ease = |v: f32| { let v = v.clamp(0., 1.); v * v * (3. - 2. * v) };
+    if t < half {
+        distance * ease((t - hold) / travel)
+    } else {
+        distance * (1. - ease((t - half - hold) / travel))
+    }
+}
 
 /// Reserve all three transport groups before laying out any widget. In
-/// particular, the two-line metadata may not move the trailing controls.
+/// particular, the metadata may not move the trailing controls.
 struct TransportRow {
     playback: Rect,
     cover: Option<Rect>,
@@ -84,20 +112,51 @@ fn dock_cell(ui: &mut Ui, id: &'static str, rect: Rect) -> Ui {
 
 /// Layout and paint together using the same actual egui galleys.
 fn track_metadata(ui: &mut Ui, p: Palette, row: Rect, title: &str,
-                  replaced: bool, time_label: Option<&str>) -> (Response, TrackMetadataRow) {
+                  replaced: bool, time_label: Option<&str>, phase: f32,
+                  animate: bool) -> (Response, TrackMetadataRow) {
     let measure = |text: &str, font: FontId| ui.painter()
         .layout_no_wrap(text.to_owned(), font, p.ink).size().x;
+    let title_galley = ui.painter().layout_no_wrap(title.to_owned(), TextStyle::Body.resolve(ui.style()), p.ink);
     let meta = TrackMetadataRow::new(
-        row, measure(title, TextStyle::Body.resolve(ui.style())) + 1.,
+        row, title_galley.size().x + 1.,
         replaced.then(|| measure("Заменено", FontId::proportional(11.)) + 12.),
         time_label.map(|t| measure(t, FontId::proportional(12.)) + 1.),
     );
-    let mut title_cell = dock_cell(ui, "transport-title", meta.title);
-    title_cell.spacing_mut().interact_size.y = row.height();
-    let response = title_cell.add(
-        Label::new(RichText::new(title).strong()).halign(Align::Min)
-            .truncate().sense(Sense::click()),
-    );
+    let id = ui.id().with("transport-title-marquee");
+    let start = ui.data_mut(|d| {
+        let state = d.get_temp::<TitleMarquee>(id)
+            .filter(|s| s.title == title && (s.width - meta.title.width()).abs() < 0.5)
+            .unwrap_or_else(|| TitleMarquee { title: title.to_owned(), width: meta.title.width(), start: phase });
+        let start = state.start;
+        d.insert_temp(id, state);
+        start
+    });
+    let distance = (title_galley.size().x - meta.title.width()).max(0.);
+    let offset = marquee_offset(distance, phase - start);
+    if animate && distance > 0.5 && ui.is_rect_visible(meta.title) {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+    let response = ui.interact(meta.title, id.with("label"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, title));
+    let painter = ui.painter().with_clip_rect(meta.title.intersect(ui.clip_rect()));
+    painter.galley(
+        pos2(meta.title.left() - offset, meta.title.center().y - title_galley.size().y / 2.),
+        title_galley, p.ink);
+    // Fade only the edges that are clipped while the title flows.
+    let fade_width = 8_f32.min(meta.title.width() / 4.);
+    for left in [true, false] {
+        if if left { offset <= 0.5 } else { distance - offset <= 0.5 } { continue; }
+        let x = if left { meta.title.left() } else { meta.title.right() - fade_width };
+        let r = Rect::from_min_size(pos2(x, meta.title.top()), vec2(fade_width, meta.title.height()));
+        let (a, b) = if left { (p.high, Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, p.high) };
+        let mut mesh = Mesh::default();
+        for (pt, color) in [(r.left_top(), a), (r.right_top(), b), (r.right_bottom(), b), (r.left_bottom(), a)] {
+            mesh.colored_vertex(pt, color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(Shape::mesh(mesh));
+    }
     let response = if replaced && meta.badge.is_none() {
         response.on_hover_text(format!("{title}\n{REPLACEMENT_TOOLTIP}"))
     } else {
@@ -105,7 +164,7 @@ fn track_metadata(ui: &mut Ui, p: Palette, row: Rect, title: &str,
     };
     if let Some(badge) = meta.badge {
         let response = ui.interact(badge, ui.id().with("transport-replacement"), Sense::hover());
-        ui.painter().rect_filled(badge, 8, p.accent.gamma_multiply(
+        ui.painter().rect_filled(badge, 7, p.accent.gamma_multiply(
             if response.hovered() { 0.26 } else { 0.14 }));
         ui.painter().text(badge.center(), Align2::CENTER_CENTER,
             "Заменено", FontId::proportional(11.), p.accent);
@@ -120,29 +179,32 @@ fn track_metadata(ui: &mut Ui, p: Palette, row: Rect, title: &str,
 }
 
 #[test]
-fn track_metadata_puts_title_first_badge_after_and_time_right() {
-    for width in [48., 100., 179., 180., 235., 300., 400., 800.] {
+fn track_metadata_puts_status_below_title_and_progress_below_status() {
+    for width in [48., 60., 100., 179., 180., 235., 300., 400., 800.] {
         for title_width in [18., 94., 230., 1000.] {
             for replaced in [false, true] {
                 for timed in [false, true] {
-                    let row = Rect::from_min_size(pos2(13., 7.), vec2(width, 20.));
+                    let row = Rect::from_min_size(pos2(13., 7.), vec2(width, DOCK_HEIGHT));
                     let meta = TrackMetadataRow::new(row, title_width,
                         replaced.then_some(60.), timed.then_some(66.));
                     assert_eq!(meta.title.left(), row.left());
-                    assert!(row.contains_rect(meta.title));
+                    assert!(row.contains_rect(meta.title) && row.contains_rect(meta.progress));
                     assert!(meta.title.width() <= title_width);
-                    let badge_expected = replaced && width >= 180.;
+                    let badge_expected = replaced && width >= 60.;
                     assert_eq!(meta.badge.is_some(), badge_expected);
                     if let Some(badge) = meta.badge {
                         assert!(row.contains_rect(badge));
-                        assert!((badge.left() - meta.title.right() - METADATA_GAP).abs() < 0.01);
-                        assert_eq!(badge.center().y, row.center().y);
+                        assert_eq!(badge.left(), meta.title.left());
+                        assert!(meta.title.bottom() < badge.top());
+                        assert!(badge.bottom() < meta.progress.top());
+                    } else {
+                        assert!(meta.title.bottom() < meta.progress.top());
                     }
                     if let Some(time) = meta.time {
                         assert!(timed && row.contains_rect(time));
                         assert_eq!(time.right(), row.right());
-                        let trailing = meta.badge.unwrap_or(meta.title).right();
-                        assert!(trailing + METADATA_GAP <= time.left());
+                        assert!(meta.title.right() + METADATA_GAP <= time.left());
+                        assert_eq!(time.center().y, meta.title.center().y);
                     }
                     if title_width == 18. { assert_eq!(meta.title.width(), title_width); }
                 }
@@ -152,12 +214,32 @@ fn track_metadata_puts_title_first_badge_after_and_time_right() {
 }
 
 #[test]
+fn marquee_waits_moves_smoothly_and_returns_without_jumps() {
+    let distance = 84.;
+    let travel = distance / 28.;
+    let half = 1.2 + travel;
+    assert_eq!(marquee_offset(0., 100.), 0.);
+    assert_eq!(marquee_offset(distance, 0.), 0.);
+    assert_eq!(marquee_offset(distance, 1.1), 0.);
+    assert!((marquee_offset(distance, 1.2 + travel / 2.) - distance / 2.).abs() < 0.01);
+    assert!((marquee_offset(distance, half + 0.5) - distance).abs() < 0.01);
+    assert!(marquee_offset(distance, 2. * half).abs() < 0.01);
+    let mut previous = 0.;
+    for i in 0..=1200 {
+        let offset = marquee_offset(distance, i as f32 * 0.01);
+        assert!(offset >= 0. && offset <= distance);
+        assert!((offset - previous).abs() < 0.5);
+        previous = offset;
+    }
+}
+
+#[test]
 fn track_metadata_actual_egui_text_fits_without_overlap() {
-    fn text_bounds(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+    fn text_bounds(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect, Pos2, f32)>) {
         match shape {
             Shape::Text(t) => {
                 let rect = t.galley.rect.translate(t.pos.to_vec2()).intersect(clip);
-                out.push((t.galley.job.text.clone(), rect));
+                out.push((t.galley.job.text.clone(), rect, t.pos, t.galley.size().x));
             }
             Shape::Vec(shapes) => {
                 for s in shapes { text_bounds(s, clip, out); }
@@ -165,40 +247,50 @@ fn track_metadata_actual_egui_text_fits_without_overlap() {
             _ => {}
         }
     }
-    for width in [100., 179., 180., 240., 360., 650.] {
+    for width in [48., 100., 179., 240., 360., 650.] {
         for title in ["Короткий · Артист", "Очень длинное название для проверки узкой панели · Тестовый исполнитель"] {
-            for dpi in [1., 1.25, 2.] {
-                let ctx = Context::default();
-                fonts(&ctx);
-                let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 16., 100.))), ..Default::default() };
-                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
-                let mut result = None;
-                let output = ctx.run(input, |ctx| {
-                    CentralPanel::default().show(ctx, |ui| {
-                        ui.style_mut().text_styles.insert(TextStyle::Body, FontId::proportional(15.));
-                        let (row, _) = ui.allocate_exact_size(vec2(width, 20.), Sense::hover());
-                        let palette = Palette { ink: Color32::WHITE, accent: Color32::LIGHT_RED, muted: Color32::GRAY, ..Default::default() };
-                        let (_, meta) = track_metadata(ui, palette, row, title, true, Some("1:27 / 3:32"));
-                        result = Some(meta);
-                    });
-                });
-                let meta = result.unwrap();
-                let mut text = vec![];
-                for clipped in &output.shapes { text_bounds(&clipped.shape, clipped.clip_rect, &mut text); }
-                let painted_title = text.iter().find(|(t,_)| t == title).expect("real title paint").1;
-                assert!((painted_title.left()-meta.title.left()).abs() <= 1.);
-                assert!(meta.title.expand(1.).contains_rect(painted_title));
-                if let Some(badge) = meta.badge {
-                    let actual = text.iter().find(|(t,_)| t=="Заменено").expect("real status paint").1;
-                    assert!(badge.expand(1.).contains_rect(actual));
-                    assert!(painted_title.right() + METADATA_GAP - 1. <= badge.left());
-                    if let Some(time) = meta.time {
-                        let time_actual = text.iter().find(|(t,_)| t=="1:27 / 3:32").expect("actual timing paint").1;
-                        assert!(time.expand(1.).contains_rect(time_actual));
-                        assert!(badge.right() + METADATA_GAP <= time_actual.left() + 1.);
+            for replaced in [false, true] {
+                for dpi in [1., 1.25, 2.] {
+                    let ctx = Context::default();
+                    fonts(&ctx);
+                    let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 16., 100.))), ..Default::default() };
+                    input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                    for phase in [0., 2.5, 6.] {
+                        let mut result = None;
+                        let output = ctx.run(input.clone(), |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                ui.style_mut().text_styles.insert(TextStyle::Body, FontId::proportional(15.));
+                                let (row, _) = ui.allocate_exact_size(vec2(width, DOCK_HEIGHT), Sense::hover());
+                                let palette = Palette { ink: Color32::WHITE, accent: Color32::LIGHT_RED, muted: Color32::GRAY, ..Default::default() };
+                                let (_, meta) = track_metadata(ui, palette, row, title, replaced, Some("1:27 / 3:32"), phase, true);
+                                result = Some(meta);
+                            });
+                        });
+                        let meta = result.unwrap();
+                        let mut text = vec![];
+                        for clipped in &output.shapes { text_bounds(&clipped.shape, clipped.clip_rect, &mut text); }
+                        let (_, painted_title, origin, natural_width) = text.iter().find(|(t,_,_,_)| t == title).expect("real title paint");
+                        let painted_title = *painted_title;
+                        assert!(meta.title.expand(1.).contains_rect(painted_title));
+                        if phase == 0. || *natural_width <= meta.title.width() {
+                            assert!((origin.x-meta.title.left()).abs() <= 1.);
+                        } else if phase == 2.5 && *natural_width - meta.title.width() > 2. {
+                            assert!(origin.x < meta.title.left() - 0.05, "overflowing title should visibly move");
+                        }
+                        if let Some(badge) = meta.badge {
+                            let actual = text.iter().find(|(t,_,_,_)| t=="Заменено").expect("real status paint").1;
+                            assert!(badge.expand(1.).contains_rect(actual));
+                            assert!(!painted_title.intersects(actual));
+                            assert!(actual.bottom() <= meta.progress.top());
+                        } else {
+                            assert!(!text.iter().any(|(t,_,_,_)| t=="Заменено"));
+                        }
+                        if let Some(time) = meta.time {
+                            let actual = text.iter().find(|(t,_,_,_)| t=="1:27 / 3:32").expect("actual timing paint").1;
+                            assert!(time.expand(1.).contains_rect(actual));
+                            assert!(painted_title.right() + METADATA_GAP <= actual.left() + 1.);
+                        }
                     }
-                } else {
-                    assert!(!text.iter().any(|(t,_)| t=="Заменено"));
                 }
             }
         }
@@ -803,18 +895,17 @@ impl App {
             }
         }).unwrap_or_else(|| "Выберите трек".into());
         let track = cells.track;
-        let title_row = Rect::from_min_size(
-            pos2(track.left(), track.center().y - 19.), vec2(track.width(), 20.));
         let replaced = now.codec == "S3" && now.error_text.is_empty()
             && now.track.is_some() && !now.buffering;
         let time_label = (now.duration_ms > 0).then(|| format!(
             "{} / {}", clock(now.position_ms), clock(now.duration_ms)));
-        let (response, _) = track_metadata(ui, self.p, title_row, &title, replaced, time_label.as_deref());
+        let animate = !(self.s.settings.get_bool(K::CalmWhenInactive) && !ui.input(|i| i.focused));
+        let (response, metadata) = track_metadata(
+            ui, self.p, track, &title, replaced, time_label.as_deref(), self.motion.phase, animate);
         if response.clicked() {
             self.go(Page::Playing);
         }
-        let progress_rect = Rect::from_min_size(
-            pos2(track.left() + 2., track.center().y + 3.), vec2((track.width() - 4.).max(0.), 16.));
+        let progress_rect = metadata.progress;
         let mut progress = dock_cell(ui, "transport-progress", progress_rect);
         // Keep the 4-point handle whole at both ends of the seek bar.
         progress.set_clip_rect(ui.clip_rect().intersect(progress_rect.expand2(vec2(2., 0.))));
@@ -1073,7 +1164,7 @@ impl App {
                 });
             });
         }
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), DOCK_HEIGHT), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), MINI_TRANSPORT_HEIGHT), Sense::hover());
         let playback = Rect::from_min_size(row.min, vec2(118., row.height()));
         self.controls(&mut dock_cell(ui, "mini-playback", playback), now, false);
         let volume = Rect::from_min_max(pos2(playback.right() + CONTROL_GAP, row.top()), row.max);
