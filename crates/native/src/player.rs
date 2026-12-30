@@ -1,6 +1,8 @@
 use super::*;
 use std::f32::consts::TAU;
 
+const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензуры";
+
 fn lyrics_message(
     same: bool,
     status: ym_services::LyricsStatus,
@@ -567,7 +569,7 @@ impl App {
                                         .strong()
                                         .color(self.p.accent),
                                 )
-                                .on_hover_text("Играет версия из хранилища");
+                                .on_hover_text(REPLACEMENT_TOOLTIP);
                             }
                             let text_width = text_width
                                 - if replaced && text_width >= 180. {
@@ -1087,7 +1089,8 @@ impl App {
                     ui.spinner();
                 } else if ui.available_width() > 200. {
                     if now.codec == "S3" && now.error_text.is_empty() {
-                        ui.colored_label(self.p.accent, "Заменено");
+                        ui.colored_label(self.p.accent, "Заменено")
+                            .on_hover_text(REPLACEMENT_TOOLTIP);
                     } else if now.codec != "S3" {
                         ui.weak(&now.codec);
                     }

@@ -234,6 +234,20 @@ impl Desktop {
                 s.player.previous()
             }
         }
+        #[cfg(windows)]
+        if ctx.input(|i| i.viewport().close_requested()) {
+            // Setup marks only the installed instance. Unlike closing the title
+            // bar, an update should take the same save/quit path as tray «Выйти».
+            let marked = unsafe {
+                !windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(
+                    self.window.handle as _, windows_sys::core::w!("Lunavo.QuitForUpdate"),
+                ).is_null()
+            };
+            if marked {
+                self.quit();
+                return;
+            }
+        }
         if !self.window.quitting.load(Ordering::Acquire)
             && self.hides_on_close(s)
             && ctx.input(|i| i.viewport().close_requested())

@@ -35,7 +35,7 @@ BrandingText "Lunavo"
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Установка Lunavo"
-!define MUI_WELCOMEPAGE_TEXT "Lunavo будет установлен для текущего пользователя Windows.$\r$\n$\r$\nПрава администратора не нужны. При обновлении закройте Lunavo. Ваши настройки и сохранённые данные не удаляются.$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
+!define MUI_WELCOMEPAGE_TEXT "Lunavo будет установлен для текущего пользователя Windows.$\r$\n$\r$\nПрава администратора не нужны. При обновлении установщик закроет запущенную копию Lunavo из папки установки. Ваши настройки и сохранённые данные не удаляются.$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -44,16 +44,102 @@ BrandingText "Lunavo"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
 
-; Fail before modifying application files if a previous instance is using them.
+; Eframe's root HWND keeps this title even when it is hidden in the tray.
+; Register the particular process (PID + creation time), NOT a filename: the
+; Restart Manager must not close portable copies or unrelated file holders.
+Function CloseInstalledLunavo
+  IfFileExists "$INSTDIR\lunavo.exe" 0 done
+  System::Call 'rstrtmgr::RmStartSession(*i .R0, i 0, w .r0) i.r1'
+  StrCmp $1 0 0 done
+  StrCpy $R1 0
+  StrCpy $0 0
+  ${Do}
+    FindWindow $0 "" "Lunavo" 0 $0
+    ${If} $0 = 0
+      ${ExitDo}
+    ${EndIf}
+    System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r1)'
+    System::Call 'kernel32::OpenProcess(i 0x101000, i 0, i r1) p.r2'
+    ${If} $2 != 0
+      System::Call 'kernel32::QueryFullProcessImageNameW(p r2, i 0, w .r3, *i ${NSIS_MAX_STRLEN}) i.r4'
+      ${If} $4 != 0
+      ${AndIf} $3 == "$INSTDIR\lunavo.exe"
+        ; The in-app updater already requested normal exit. Let it finish first.
+        System::Call 'kernel32::WaitForSingleObject(p r2, i 750) i.r4'
+        ${If} $4 = 258
+          ; Newer clients interpret this particular close as tray «Выйти», so
+          ; settings/session shutdown runs normally even when CloseToTray is on.
+          System::Call 'user32::SetPropW(p r0, w "Lunavo.QuitForUpdate", p 1) i.r4'
+          ${If} $4 != 0
+            System::Call 'user32::IsWindowVisible(p r0) i.r4'
+            ${If} $4 = 0
+              System::Call 'user32::ShowWindowAsync(p r0, i 4)'
+            ${EndIf}
+            System::Call 'user32::PostMessageW(p r0, i 0x10, p 0, p 0) i.r4'
+            ${If} $4 != 0
+              System::Call 'kernel32::WaitForSingleObject(p r2, i 2500) i.r4'
+            ${EndIf}
+            ; If the thread is gone, never touch a potentially recycled HWND.
+            System::Call 'kernel32::WaitForSingleObject(p r2, i 0) i.r4'
+            ${If} $4 = 258
+              System::Call 'user32::RemovePropW(p r0, w "Lunavo.QuitForUpdate")'
+            ${EndIf}
+          ${EndIf}
+          System::Call 'kernel32::WaitForSingleObject(p r2, i 0) i.r4'
+        ${EndIf}
+        ${If} $4 = 258
+          ; RM_UNIQUE_PROCESS: DWORD PID followed by FILETIME (two DWORDs).
+          System::Call '*(i r1, i 0, i 0) p.r5'
+          ${If} $5 != 0
+            IntPtrOp $6 $5 + 4
+            System::Call 'kernel32::GetProcessTimes(p r2, p r6, *l .r7, *l .r8, *l .r9) i.r4'
+            ${If} $4 != 0
+              System::Call 'rstrtmgr::RmRegisterResources(i R0, i 0, p 0, i 1, p r5, i 0, p 0) i.r4'
+              ${If} $4 = 0
+                StrCpy $R1 1
+              ${EndIf}
+            ${EndIf}
+            System::Free $5
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r2)'
+    ${EndIf}
+  ${Loop}
+  ${If} $R1 = 1
+    DetailPrint "Завершение работы Lunavo…"
+    ; Older clients may ignore the session-end request and hide on WM_CLOSE.
+    System::Call 'rstrtmgr::RmShutdown(i R0, i 0, p 0) i.r4'
+    ${If} $4 = 351 ; ERROR_FAIL_SHUTDOWN
+      MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "Lunavo не закрылся. Принудительно завершить приложение и продолжить? Несохранённое состояние может быть потеряно.$\r$\nЧтобы выйти самостоятельно через меню в трее, выберите «Нет»." /SD IDNO IDNO skip_force
+      ; The session contains only the verified executable's PID + creation time.
+      System::Call 'rstrtmgr::RmShutdown(i R0, i 1, p 0)'
+skip_force:
+    ${EndIf}
+  ${EndIf}
+  System::Call 'rstrtmgr::RmEndSession(i R0)'
+done:
+FunctionEnd
+
+; A closing instance can have released its window but still hold either binary.
 !macro CheckUnlocked PATH
   ${If} ${FileExists} "${PATH}"
-    System::Call 'kernel32::CreateFileW(w "${PATH}", i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p.r0'
-    ${If} $0 = -1
-      MessageBox MB_OK|MB_ICONEXCLAMATION "Закройте Lunavo и повторите операцию. Не удалось получить доступ к файлу." /SD IDOK
-      SetErrorLevel 2
-      Abort
-    ${EndIf}
-    System::Call 'kernel32::CloseHandle(p r0)'
+    StrCpy $1 0
+    ${Do}
+      System::Call 'kernel32::CreateFileW(w "${PATH}", i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p.r0'
+      ${If} $0 != -1
+        System::Call 'kernel32::CloseHandle(p r0)'
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 + 1
+      ${If} $1 >= 40
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Файл занят: ${PATH}.$\r$\nЕсли Lunavo ещё работает, выберите «Выйти» в трее и нажмите «Повторить»." /SD IDCANCEL IDRETRY +3
+        SetErrorLevel 2
+        Abort
+        StrCpy $1 0
+      ${EndIf}
+      Sleep 125
+    ${Loop}
   ${EndIf}
 !macroend
 
@@ -81,6 +167,7 @@ FunctionEnd
 
 Section "Lunavo (обязательно)" Core
   SectionIn RO
+  Call CloseInstalledLunavo
   !insertmacro CheckUnlocked "$INSTDIR\lunavo.exe"
   !insertmacro CheckUnlocked "$INSTDIR\libmpv-2.dll"
   ClearErrors
