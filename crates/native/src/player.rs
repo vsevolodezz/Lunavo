@@ -7,6 +7,31 @@ const CONTROL_GAP: f32 = 4.;
 const CONTROL_SIZE: f32 = 32.;
 const DOCK_HEIGHT: f32 = 48.;
 const VOLUME_FIXED_WIDTH: f32 = CONTROL_SIZE + 48. + 2. * CONTROL_GAP;
+const METADATA_GAP: f32 = 6.;
+
+struct TrackMetadataRow {
+    title: Rect,
+    badge: Option<Rect>,
+    time: Option<Rect>,
+}
+impl TrackMetadataRow {
+    fn new(row: Rect, title_width: f32, badge_width: Option<f32>, time_width: Option<f32>) -> Self {
+        // The title always owns the left edge. Status sits immediately after
+        // the actual title (or its ellipsis), never in a reserved leading slot.
+        let badge_width = badge_width.filter(|_| row.width() >= 180.);
+        let badge_space = badge_width.map_or(0., |w| w + METADATA_GAP);
+        let time_width = time_width.filter(|_| row.width() - badge_space > 235.);
+        let time_space = time_width.map_or(0., |w| w + 2. * METADATA_GAP);
+        let available = (row.width() - badge_space - time_space).max(0.);
+        let title = Rect::from_min_size(row.min, vec2(title_width.min(available), row.height()));
+        let badge = badge_width.map(|w| Rect::from_center_size(
+            pos2(title.right() + METADATA_GAP + w / 2., row.center().y), vec2(w, 16.)));
+        let time = time_width.map(|w| Rect::from_min_size(
+            pos2(row.right() - w, row.top()), vec2(w, row.height())));
+        Self { title, badge, time }
+    }
+}
+
 
 /// Reserve all three transport groups before laying out any widget. In
 /// particular, the two-line metadata may not move the trailing controls.
@@ -55,6 +80,129 @@ fn dock_cell(ui: &mut Ui, id: &'static str, rect: Rect) -> Ui {
     child.spacing_mut().button_padding = vec2(4., 4.);
     child.spacing_mut().interact_size = Vec2::splat(CONTROL_SIZE);
     child
+}
+
+/// Layout and paint together using the same actual egui galleys.
+fn track_metadata(ui: &mut Ui, p: Palette, row: Rect, title: &str,
+                  replaced: bool, time_label: Option<&str>) -> (Response, TrackMetadataRow) {
+    let measure = |text: &str, font: FontId| ui.painter()
+        .layout_no_wrap(text.to_owned(), font, p.ink).size().x;
+    let meta = TrackMetadataRow::new(
+        row, measure(title, TextStyle::Body.resolve(ui.style())) + 1.,
+        replaced.then(|| measure("Заменено", FontId::proportional(11.)) + 12.),
+        time_label.map(|t| measure(t, FontId::proportional(12.)) + 1.),
+    );
+    let mut title_cell = dock_cell(ui, "transport-title", meta.title);
+    title_cell.spacing_mut().interact_size.y = row.height();
+    let response = title_cell.add(
+        Label::new(RichText::new(title).strong()).halign(Align::Min)
+            .truncate().sense(Sense::click()),
+    );
+    let response = if replaced && meta.badge.is_none() {
+        response.on_hover_text(format!("{title}\n{REPLACEMENT_TOOLTIP}"))
+    } else {
+        response.on_hover_text(title)
+    };
+    if let Some(badge) = meta.badge {
+        let response = ui.interact(badge, ui.id().with("transport-replacement"), Sense::hover());
+        ui.painter().rect_filled(badge, 8, p.accent.gamma_multiply(
+            if response.hovered() { 0.26 } else { 0.14 }));
+        ui.painter().text(badge.center(), Align2::CENTER_CENTER,
+            "Заменено", FontId::proportional(11.), p.accent);
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, REPLACEMENT_TOOLTIP));
+        response.on_hover_text(REPLACEMENT_TOOLTIP);
+    }
+    if let (Some(time), Some(label)) = (meta.time, time_label) {
+        ui.painter().text(time.right_center(), Align2::RIGHT_CENTER,
+            label, FontId::proportional(12.), p.muted);
+    }
+    (response, meta)
+}
+
+#[test]
+fn track_metadata_puts_title_first_badge_after_and_time_right() {
+    for width in [48., 100., 179., 180., 235., 300., 400., 800.] {
+        for title_width in [18., 94., 230., 1000.] {
+            for replaced in [false, true] {
+                for timed in [false, true] {
+                    let row = Rect::from_min_size(pos2(13., 7.), vec2(width, 20.));
+                    let meta = TrackMetadataRow::new(row, title_width,
+                        replaced.then_some(60.), timed.then_some(66.));
+                    assert_eq!(meta.title.left(), row.left());
+                    assert!(row.contains_rect(meta.title));
+                    assert!(meta.title.width() <= title_width);
+                    let badge_expected = replaced && width >= 180.;
+                    assert_eq!(meta.badge.is_some(), badge_expected);
+                    if let Some(badge) = meta.badge {
+                        assert!(row.contains_rect(badge));
+                        assert!((badge.left() - meta.title.right() - METADATA_GAP).abs() < 0.01);
+                        assert_eq!(badge.center().y, row.center().y);
+                    }
+                    if let Some(time) = meta.time {
+                        assert!(timed && row.contains_rect(time));
+                        assert_eq!(time.right(), row.right());
+                        let trailing = meta.badge.unwrap_or(meta.title).right();
+                        assert!(trailing + METADATA_GAP <= time.left());
+                    }
+                    if title_width == 18. { assert_eq!(meta.title.width(), title_width); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn track_metadata_actual_egui_text_fits_without_overlap() {
+    fn text_bounds(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2()).intersect(clip);
+                out.push((t.galley.job.text.clone(), rect));
+            }
+            Shape::Vec(shapes) => {
+                for s in shapes { text_bounds(s, clip, out); }
+            }
+            _ => {}
+        }
+    }
+    for width in [100., 179., 180., 240., 360., 650.] {
+        for title in ["Короткий · Артист", "Очень длинное название для проверки узкой панели · Тестовый исполнитель"] {
+            for dpi in [1., 1.25, 2.] {
+                let ctx = Context::default();
+                fonts(&ctx);
+                let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 16., 100.))), ..Default::default() };
+                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                let mut result = None;
+                let output = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.style_mut().text_styles.insert(TextStyle::Body, FontId::proportional(15.));
+                        let (row, _) = ui.allocate_exact_size(vec2(width, 20.), Sense::hover());
+                        let palette = Palette { ink: Color32::WHITE, accent: Color32::LIGHT_RED, muted: Color32::GRAY, ..Default::default() };
+                        let (_, meta) = track_metadata(ui, palette, row, title, true, Some("1:27 / 3:32"));
+                        result = Some(meta);
+                    });
+                });
+                let meta = result.unwrap();
+                let mut text = vec![];
+                for clipped in &output.shapes { text_bounds(&clipped.shape, clipped.clip_rect, &mut text); }
+                let painted_title = text.iter().find(|(t,_)| t == title).expect("real title paint").1;
+                assert!((painted_title.left()-meta.title.left()).abs() <= 1.);
+                assert!(meta.title.expand(1.).contains_rect(painted_title));
+                if let Some(badge) = meta.badge {
+                    let actual = text.iter().find(|(t,_)| t=="Заменено").expect("real status paint").1;
+                    assert!(badge.expand(1.).contains_rect(actual));
+                    assert!(painted_title.right() + METADATA_GAP - 1. <= badge.left());
+                    if let Some(time) = meta.time {
+                        let time_actual = text.iter().find(|(t,_)| t=="1:27 / 3:32").expect("actual timing paint").1;
+                        assert!(time.expand(1.).contains_rect(time_actual));
+                        assert!(badge.right() + METADATA_GAP <= time_actual.left() + 1.);
+                    }
+                } else {
+                    assert!(!text.iter().any(|(t,_)| t=="Заменено"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -657,32 +805,12 @@ impl App {
         let track = cells.track;
         let title_row = Rect::from_min_size(
             pos2(track.left(), track.center().y - 19.), vec2(track.width(), 20.));
-        let mut left = title_row.left();
-        let mut right = title_row.right();
         let replaced = now.codec == "S3" && now.error_text.is_empty()
             && now.track.is_some() && !now.buffering;
-        if replaced && track.width() >= 180. {
-            let badge = Rect::from_min_size(title_row.min, vec2(74., title_row.height()));
-            dock_cell(ui, "transport-source", badge)
-                .label(RichText::new("Заменено").size(12.).strong().color(self.p.accent))
-                .on_hover_text(REPLACEMENT_TOOLTIP);
-            left = badge.right() + CONTROL_GAP;
-        }
-        if right - left > 235. && now.duration_ms > 0 {
-            ui.painter().text(
-                title_row.right_center(), Align2::RIGHT_CENTER,
-                format!("{} / {}", clock(now.position_ms), clock(now.duration_ms)),
-                FontId::proportional(12.), self.p.muted,
-            );
-            right -= 107.;
-        }
-        let title_rect = Rect::from_min_max(pos2(left, title_row.top()), pos2(right.max(left), title_row.bottom()));
-        let mut title_cell = dock_cell(ui, "transport-title", title_rect);
-        title_cell.spacing_mut().interact_size.y = title_row.height();
-        if title_cell.add(
-            Label::new(RichText::new(&title).strong()).halign(Align::Min)
-                .truncate().sense(Sense::click()),
-        ).on_hover_text(&title).clicked() {
+        let time_label = (now.duration_ms > 0).then(|| format!(
+            "{} / {}", clock(now.position_ms), clock(now.duration_ms)));
+        let (response, _) = track_metadata(ui, self.p, title_row, &title, replaced, time_label.as_deref());
+        if response.clicked() {
             self.go(Page::Playing);
         }
         let progress_rect = Rect::from_min_size(

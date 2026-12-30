@@ -418,18 +418,19 @@ static void symbolView(UIView *parent, CGRect frame, NSString *symbol, int color
 @end
 @implementation LunavoLyricsGlyph
 - (void)drawRect:(CGRect)dirty {
-  // Shared lyrics motif: a single eighth note and three text lines.
+  // Shared lyrics motif: a page with a folded corner and three text lines.
   double s=self.bounds.size.width/24;
   [self.tintColor setStroke];
   UIBezierPath *path=[UIBezierPath bezierPath];path.lineWidth=1.8*s;path.lineCapStyle=path.lineJoinStyle=1;
-  [path moveToPoint:(CGPoint){8*s,17*s}];[path addLineToPoint:(CGPoint){8*s,4*s}];
-  [path addLineToPoint:(CGPoint){12*s,7*s}];
+  [path moveToPoint:(CGPoint){5*s,3*s}];[path addLineToPoint:(CGPoint){14*s,3*s}];
+  [path addLineToPoint:(CGPoint){19*s,8*s}];[path addLineToPoint:(CGPoint){19*s,21*s}];
+  [path addLineToPoint:(CGPoint){5*s,21*s}];[path closePath];
+  [path moveToPoint:(CGPoint){14*s,3*s}];[path addLineToPoint:(CGPoint){14*s,8*s}];
+  [path addLineToPoint:(CGPoint){19*s,8*s}];
   for(int i=0;i<3;i++){
-    double y=(10+4*i)*s;[path moveToPoint:(CGPoint){13*s,y}];[path addLineToPoint:(CGPoint){(i==2?19:22)*s,y}];
+    double y=(11+3*i)*s;[path moveToPoint:(CGPoint){8*s,y}];[path addLineToPoint:(CGPoint){(i==2?13:16)*s,y}];
   }
   [path stroke];
-  UIBezierPath *head=[UIBezierPath bezierPath];head.lineWidth=4.2*s;head.lineCapStyle=1;
-  [head moveToPoint:(CGPoint){4.5*s,18.3*s}];[head addLineToPoint:(CGPoint){6.7*s,17.4*s}];[head stroke];
 }
 @end
 static void lyricsGlyph(UIView *parent,CGRect frame,int color){
