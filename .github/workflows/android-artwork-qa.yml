@@ -1,0 +1,36 @@
+name: Android artwork fill QA
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'scripts/qa-artwork/**'
+      - '.github/workflows/android-artwork-qa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  artwork-fill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Render synthetic 247px artwork into the full player
+        env:
+          ARTWORK_QA_OUTPUT: ${{ runner.temp }}/artwork-qa.png
+        run: bash scripts/qa-artwork/run_on_hosted_runner.sh "$GITHUB_WORKSPACE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-android-artwork-qa
+          path: ${{ runner.temp }}/artwork-qa.png
+          if-no-files-found: error
+          retention-days: 7

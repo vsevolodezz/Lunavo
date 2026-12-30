@@ -1,0 +1,144 @@
+name: Lunavo macOS
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'assets/**'
+      - 'packaging/macos/**'
+      - '.github/workflows/macos.yml'
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      LUNAVO_YM_CLIENT_ID:
+        required: true
+      LUNAVO_YM_CLIENT_SECRET:
+        required: true
+      LUNAVO_YM_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_KEY:
+        required: true
+      LUNAVO_YM_LYRICS_SIGN_KEY:
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  notices:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
+    name: Exact upstream source and licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: iina/deps-buildscripts
+          ref: 481d85063ad9dead4251fc199d3869acec6318c8
+          path: deps-recipe
+          persist-credentials: false
+      - run: python3 packaging/macos/source_notices.py --recipe deps-recipe --out notices
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-third-party-notices
+          path: notices/
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: notices
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Static package tests
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          python3 -m unittest discover -s packaging/macos -p 'test_*.py'
+          bash -n packaging/macos/prepare_deps.sh
+      - name: Fetch or build pinned libmpv runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/macos/prepare_deps.sh "${{ matrix.arch }}" "$RUNNER_TEMP/lunavo-mpv"
+      - name: Prepare Rust toolchain
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup target add --toolchain 1.101.0 "${{ matrix.target }}"
+      - name: Test desktop client without production credentials
+        env:
+          LUNAVO_YM_CLIENT_ID: fixture1
+          LUNAVO_YM_CLIENT_SECRET: fixture2
+          LUNAVO_YM_CLIENT: fixture3
+          LUNAVO_YM_SIGN_CLIENT: fixture4
+          LUNAVO_YM_SIGN_KEY: fixture5
+          LUNAVO_YM_LYRICS_SIGN_KEY: fixture6
+        run: |
+          cargo +1.101.0 test --locked --release --target "${{ matrix.target }}" -p lunavo --lib
+      - name: Compile desktop client
+        env:
+          LUNAVO_YM_CLIENT_ID: ${{ github.event_name == 'pull_request' && 'fixture1' || secrets.LUNAVO_YM_CLIENT_ID }}
+          LUNAVO_YM_CLIENT_SECRET: ${{ github.event_name == 'pull_request' && 'fixture2' || secrets.LUNAVO_YM_CLIENT_SECRET }}
+          LUNAVO_YM_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture3' || secrets.LUNAVO_YM_CLIENT }}
+          LUNAVO_YM_SIGN_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture4' || secrets.LUNAVO_YM_SIGN_CLIENT }}
+          LUNAVO_YM_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture5' || secrets.LUNAVO_YM_SIGN_KEY }}
+          LUNAVO_YM_LYRICS_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture6' || secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+        run: |
+          cargo +1.101.0 build --locked --release --target "${{ matrix.target }}" -p lunavo
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-third-party-notices
+          path: notices
+      - name: Bundle, ad-hoc sign and verify mounted DMG
+        run: |
+          cp "$RUNNER_TEMP/lunavo-mpv/provenance.txt" notices/BINARY-PROVENANCE.txt
+          git rev-parse HEAD > notices/LUNAVO-SOURCE-COMMIT.txt
+          python3 packaging/macos/bundle.py \
+            --arch "${{ matrix.arch }}" \
+            --exe target/${{ matrix.target }}/release/lunavo \
+            --deps "$RUNNER_TEMP/lunavo-mpv/libs" --notices notices --out target/macos
+      - name: Stage release DMG
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          dmgs=(target/macos/*.dmg)
+          [[ ${#dmgs[@]} -eq 1 && -s "${dmgs[0]}" ]]
+          name=arm64
+          if [[ "$ARCH" == x86_64 ]]; then name=x64; fi
+          mkdir -p target/dist
+          mv "${dmgs[0]}" "target/dist/Lunavo-macOS-$name.dmg"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: lunavo-macos-${{ matrix.arch }}
+          path: target/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30

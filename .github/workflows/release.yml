@@ -1,0 +1,126 @@
+name: Prepare complete release draft
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version from platform manifests (X.Y.Z, no v)
+        required: true
+        type: string
+      version_code:
+        description: Android versionCode (must match the signed APK)
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lunavo-release-draft
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check platform versions and require an unused tag
+        env:
+          VERSION: ${{ inputs.version }}
+          CODE: ${{ inputs.version_code }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m unittest discover -s .github -p test_release.py
+          python3 .github/release.py verify-version "$VERSION" "$CODE"
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')
+          if grep -Fqx "v$VERSION" <<< "$tags"; then
+            echo "::error::Existing tags are immutable; use a new version."
+            exit 1
+          fi
+  android:
+    needs: verify-version
+    uses: ./.github/workflows/android-signed.yml
+    with:
+      version_name: ${{ inputs.version }}
+      version_code: ${{ inputs.version_code }}
+    secrets:
+      LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+      LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+      LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+      LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+      LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+      LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+      LUNAVO_ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.LUNAVO_ANDROID_RELEASE_KEYSTORE_B64 }}
+      LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+  windows:
+    needs: verify-version
+    uses: ./.github/workflows/build.yml
+    secrets:
+      LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+      LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+      LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+      LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+      LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+      LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+  iphone:
+    needs: verify-version
+    uses: ./.github/workflows/iphone.yml
+    secrets:
+      LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+      LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+      LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+      LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+      LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+      LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+  macos:
+    needs: verify-version
+    uses: ./.github/workflows/macos.yml
+    secrets:
+      LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+      LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+      LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+      LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+      LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+      LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+
+  draft:
+    needs: [android, windows, iphone, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunavo-android-signed
+          path: dist/lunavo-android-signed
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunavo-windows
+          path: dist/lunavo-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunavo-iphone
+          path: dist/lunavo-iphone
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunavo-macos-arm64
+          path: dist/lunavo-macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: lunavo-macos-x86_64
+          path: dist/lunavo-macos-x86_64
+      - name: Verify the exact asset set, generate SHA-256, create a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 .github/release.py stage dist release "$VERSION"
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --draft --title "Lunavo $VERSION" --generate-notes

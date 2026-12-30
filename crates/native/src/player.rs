@@ -1,0 +1,1253 @@
+use super::*;
+use std::f32::consts::TAU;
+
+fn lyrics_message(
+    same: bool,
+    status: ym_services::LyricsStatus,
+    empty: bool,
+) -> Option<&'static str> {
+    use ym_services::LyricsStatus::*;
+    match status {
+        _ if !same => Some("Поиск текста"),
+        Idle | Loading => Some("Поиск текста"),
+        Error => Some("Не удалось загрузить текст"),
+        NotFound => Some("Не найдено"),
+        Ok if empty => Some("Не найдено"),
+        Ok => None,
+    }
+}
+fn luminance(color: Color32) -> f32 {
+    let c = Rgba::from(color);
+    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+}
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let a = luminance(a) + 0.05;
+    let b = luminance(b) + 0.05;
+    a.max(b) / a.min(b)
+}
+fn readable(color: Color32, bg: Color32) -> Color32 {
+    let target = if luminance(bg) > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    for i in 0..=20 {
+        let c = color.lerp_to_gamma(target, i as f32 / 20.);
+        if contrast(c, bg) >= 4.5 {
+            return c;
+        }
+    }
+    target
+}
+#[test]
+fn lyrics_states() {
+    use ym_services::LyricsStatus::*;
+    assert_eq!(lyrics_message(false, Ok, false), Some("Поиск текста"));
+    assert_eq!(lyrics_message(true, Loading, true), Some("Поиск текста"));
+    assert_eq!(lyrics_message(true, NotFound, true), Some("Не найдено"));
+    assert_eq!(lyrics_message(true, Ok, true), Some("Не найдено"));
+    assert_eq!(lyrics_message(true, Ok, false), None);
+    assert_eq!(
+        lyrics_message(true, Error, true),
+        Some("Не удалось загрузить текст")
+    );
+}
+#[test]
+fn lyrics_contrast() {
+    for bg in [
+        Color32::from_gray(22),
+        Color32::from_gray(240),
+        Color32::from_rgb(44, 25, 55),
+    ] {
+        for color in [bg, Color32::from_gray(122), Color32::from_rgb(110, 40, 120)] {
+            assert!(contrast(readable(color, bg), bg) >= 4.5);
+        }
+    }
+}
+fn orbit(rect: Rect, n: usize) -> Vec<Pos2> {
+    let radii = rect.size() * 0.5;
+    let at = |i: usize| rect.center() + Vec2::angled(2.23 + TAU * i as f32 / 720.) * radii;
+    let mut length = vec![0.];
+    for i in 1..=720 {
+        length.push(length[i - 1] + at(i).distance(at(i - 1)));
+    }
+    (0..n)
+        .map(|i| at(length.partition_point(|x| *x < length[720] * i as f32 / n as f32)))
+        .collect()
+}
+impl App {
+    fn start_wave(&mut self) {
+        if self.s.auth.snapshot().account.is_none() {
+            self.tab = 3;
+            self.go(Page::Settings)
+        } else {
+            self.s.wave.play()
+        }
+    }
+    pub fn wave(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
+        let w = self.s.wave.snapshot();
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.), Layout::left_to_right(Align::Center), |ui| {
+            ui.heading(RichText::new("Моя волна").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("История").on_hover_text("Последние 100 треков").clicked() {
+                    self.catalog.pending = None;
+                    self.catalog.error.clear();
+                    self.go(Page::Detail);
+                    self.catalog.detail = Arc::new(Listing {
+                        title: "История прослушивания".into(),
+                        subtitle: "Недавно прослушано".into(),
+                        items: SearchResults { tracks: self.recent.items.clone(), ..Default::default() },
+                        ..Default::default()
+                    });
+                }
+            });
+        });
+        if w.loading || !w.station_title.is_empty() || !w.selection.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if w.loading {
+                    ui.spinner();
+                }
+                if !w.station_title.is_empty() {
+                    ui.label(&w.station_title);
+                }
+                if !w.selection.is_empty() && ui.button("Сбросить").clicked() {
+                    for (k, v) in &w.selection {
+                        self.s.wave.select(k.clone(), v.clone());
+                    }
+                }
+            });
+        }
+        if !w.error_text.is_empty() {
+            ui.label(&w.error_text);
+        }
+        let fallback = ym_services::wave::fallback_groups();
+        let groups = if w.groups.is_empty() {
+            fallback.as_slice()
+        } else {
+            w.groups.as_slice()
+        };
+        let count = groups.iter().map(|g| g.items.len() + 1).sum::<usize>();
+        let rect = ui.available_rect_before_wrap().shrink2(vec2(12., 16.));
+        let positions = orbit(rect.shrink(49.), count);
+        let gap = positions
+            .iter()
+            .zip(positions.iter().cycle().skip(1))
+            .map(|(a, b)| a.distance(*b))
+            .fold(94., f32::min);
+        let compact = gap < 72. || rect.height() < 345. || rect.width() < 620.;
+        let playing = now.playing && w.active && w.station.is_empty();
+        let p = self.p;
+        let (center, r) = if compact {
+            // Reserve the entire orbit button before the scrolling filters.
+            let (hero, _) = ui.allocate_exact_size(vec2(ui.available_width(), 112.), Sense::hover());
+            (hero.center(), 48.)
+        } else {
+            (rect.center(), (rect.height() * 0.21).min(118.))
+        };
+        let response = ui.interact(
+            Rect::from_center_size(center, Vec2::splat(r * 1.72)),
+            ui.id().with("wave"),
+            Sense::click(),
+        );
+        let phase = if playing { self.motion.phase * 1.6 } else { 0. };
+        let hover = ui.ctx().animate_bool(response.id, response.hovered());
+        if !compact {
+            let orbit = rect.shrink(49.);
+            let points = (0..180)
+                .map(|i| orbit.center() + Vec2::angled(TAU * i as f32 / 180.) * orbit.size() * 0.5)
+                .collect();
+            ui.painter().add(Shape::closed_line(
+                points,
+                Stroke::new(1f32, p.muted.gamma_multiply(0.15)),
+            ));
+            for i in 0..3 {
+                ui.painter().circle_stroke(
+                    center,
+                    r * (1.10 + i as f32 * 0.13),
+                    Stroke::new(1f32, p.muted.gamma_multiply(0.20 - i as f32 * 0.04)),
+                );
+            }
+        }
+        for (f, c) in [
+            (1., p.high),
+            (0.74, p.soft),
+            (0.39, p.accent),
+        ] {
+            bloom(ui, center, r * (f + 0.045 * hover), c, phase * f);
+        }
+        if !compact && !playing {
+            ui.painter().text(
+                center + vec2(0., r * 1.52),
+                Align2::CENTER_CENTER,
+                "Запустить волну",
+                FontId::proportional(15.),
+                p.ink,
+            );
+        }
+        let name = if playing { "pause" } else { "play_arrow" };
+        ui.put(
+            Rect::from_center_size(center, Vec2::splat(r * 0.68)),
+            Label::new(symbol(name, r * 0.46).color(p.on))
+                .selectable(false)
+                .sense(Sense::hover()),
+        );
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, if playing { "Пауза" } else { "Моя волна" }));
+        if response.has_focus() {
+            ui.painter().circle_stroke(center, r + 3., Stroke::new(1.5_f32, p.accent));
+        }
+        if response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Моя волна")
+            .clicked()
+        {
+            self.start_wave()
+        }
+        if compact {
+            ui.add_space(6.);
+            ScrollArea::vertical().show(ui, |ui| {
+                for g in groups {
+                    ui.add_space(9.);
+                    ui.label(RichText::new(&g.title).size(14.).strong().color(p.muted));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().button_padding = vec2(13., 7.);
+                        for item in &g.items {
+                            if ui
+                                .add({
+                                    let selected = w.selection.get(&g.key) == Some(&item.seed);
+                                    Button::new(RichText::new(&item.label).color(if selected {
+                                        p.on
+                                    } else {
+                                        p.ink
+                                    }))
+                                    .fill(if selected { p.accent } else { p.high })
+                                    .corner_radius(18)
+                                })
+                                .clicked()
+                            {
+                                self.s.wave.select(g.key.clone(), item.seed.clone())
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        let mut i = 0;
+        for (index, g) in groups.iter().enumerate() {
+            let (fill, ink) = match index {
+                0 => (p.soft, p.strong),
+                1 => (p.third, p.on_third),
+                2 => (p.accent, p.on),
+                _ => (p.high, p.ink),
+            };
+            for item in &g.items {
+                let pos = positions[i];
+                i += 1;
+                let active = w.selection.get(&g.key) == Some(&item.seed);
+                let r = gap * 0.45;
+                let target = ui.interact(
+                    Rect::from_center_size(pos, Vec2::splat(r * 2.)),
+                    ui.id().with(i),
+                    Sense::click(),
+                );
+                let f = ui.ctx().animate_bool(target.id, active || target.hovered());
+                let rect = Rect::from_center_size(pos, Vec2::splat(2. * r));
+                ui.painter()
+                    .rect_filled(rect, (r * (1. - 0.55 * f)).ceil() as u8, fill);
+                if active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        16,
+                        Stroke::new(2f32, p.ink),
+                        StrokeKind::Outside,
+                    );
+                }
+                let font = (r * 3.25 / item.label.chars().count().max(1) as f32).clamp(10., 14.);
+                ui.painter().text(
+                    pos,
+                    Align2::CENTER_CENTER,
+                    &item.label,
+                    FontId::proportional(font),
+                    ink,
+                );
+                target.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, &item.label));
+                if target.has_focus() {
+                    ui.painter().rect_stroke(rect, 16, Stroke::new(1.5_f32, ink), StrokeKind::Inside);
+                }
+                if target.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.s.wave.select(g.key.clone(), item.seed.clone())
+                }
+            }
+            ui.painter().text(
+                positions[i] + (center - positions[i]).normalized() * 23.,
+                Align2::CENTER_CENTER,
+                &g.title,
+                FontId::proportional(13.),
+                p.muted,
+            );
+            i += 1;
+        }
+    }
+    pub fn shortcuts(&mut self, ctx: &Context) {
+        let command = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if command(Key::Q) {
+            self.quit(ctx);
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let fullscreen_shortcut = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11))
+            || cfg!(target_os = "macos") && ctx.input_mut(|i| i.consume_key(Modifiers::MAC_CMD | Modifiers::CTRL, Key::F));
+        if self.page != Page::Mini && fullscreen_shortcut {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+                !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
+            ))
+        }
+        if self.page == Page::Mini {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.restore(ctx);
+                return;
+            }
+            if ctx.input(|i| i.modifiers.command || i.modifiers.alt) {
+                return;
+            }
+        }
+        if command(Key::B) {
+            self.s.settings.set(
+                K::SidebarCollapsed,
+                V::Bool(!self.s.settings.get_bool(K::SidebarCollapsed)),
+            );
+        }
+        if command(Key::P) {
+            if self.page == Page::Playing {
+                self.back()
+            } else {
+                self.go(Page::Playing)
+            }
+        }
+        if command(Key::L) {
+            if self.page == Page::Lyrics {
+                self.back()
+            } else {
+                self.go(Page::Lyrics)
+            }
+        }
+        if command(Key::Comma) {
+            self.go(Page::Settings)
+        }
+        if self.page != Page::Mini && (ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
+            || ctx.input(|i| i.pointer.button_clicked(PointerButton::Extra1)))
+        {
+            self.back()
+        }
+        let delta = if ctx.input(|i| i.modifiers.shift) {
+            10000
+        } else {
+            5000
+        };
+        let p = &self.s.player;
+        let now = p.snapshot();
+        let key = |key| ctx.input(|i| i.key_pressed(key));
+        if key(Key::Space) && now.track.is_some() {
+            p.toggle_play()
+        }
+        if key(Key::ArrowRight) {
+            if ctx.input(|i| i.modifiers.command) {
+                p.next()
+            } else {
+                p.seek_ms(now.position_ms + delta)
+            }
+        }
+        if key(Key::ArrowLeft) {
+            if ctx.input(|i| i.modifiers.command) {
+                p.previous()
+            } else {
+                p.seek_ms((now.position_ms - delta).max(0))
+            }
+        }
+        for (k, d) in [(Key::ArrowUp, 0.05), (Key::ArrowDown, -0.05)] {
+            if key(k) {
+                self.s
+                    .settings
+                    .set(K::Volume, V::Float((now.volume + d).clamp(0., 1.)));
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            if self.dock == Some(Page::Queue)
+                && !matches!(self.page, Page::Likes | Page::Playlist(_) | Page::Detail)
+            {
+                self.catalog.queue_filter.get_or_insert_with(String::new);
+                ctx.memory_mut(|m| m.request_focus(Id::new("queue-filter")));
+            } else if matches!(
+                self.page,
+                Page::Likes | Page::Playlist(_) | Page::Detail | Page::Queue
+            ) && self.catalog.filter.is_none()
+            {
+                self.catalog.filter = Some(String::new());
+                ctx.memory_mut(|m| m.request_focus(Id::new("list-filter")));
+            } else {
+                self.go(Page::Search);
+                ctx.memory_mut(|m| m.request_focus(Id::new("query")))
+            }
+        }
+        if key(Key::Escape) {
+            if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                return;
+            }
+            if self.dock.take().is_none() {
+                self.back()
+            }
+        }
+    }
+    fn progress(&self, ui: &mut Ui, now: &PlayerSnapshot) {
+        let (r, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 16.), Sense::click_and_drag());
+        let y = r.center().y;
+        let width = r.width().max(1.);
+        let pointer = response.interact_pointer_pos()
+            .map(|pos| ((pos.x - r.left()) / width).clamp(0., 1.));
+        let current = (now.position_ms as f32 / now.duration_ms.max(1) as f32).clamp(0., 1.);
+        let fraction = if response.dragged() {
+            pointer.unwrap_or(current)
+        } else {
+            current
+        };
+        let x = r.left() + fraction * r.width();
+        let phase = if now.playing {
+            self.motion.phase * 5.
+        } else {
+            0.
+        };
+        let points = (0..(fraction * r.width()) as usize)
+            .map(|j| {
+                pos2(
+                    r.left() + j as f32,
+                    y + 2.6 * (j as f32 * 0.32 - phase).sin(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if points.len() > 1 {
+            ui.painter()
+                .add(Shape::line(points, Stroke::new(2.5f32, self.p.accent)));
+        }
+        ui.painter().line_segment(
+            [pos2(x, y), r.right_center()],
+            Stroke::new(3f32, self.p.muted.gamma_multiply(0.35)),
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(pos2(x, y), vec2(4., 14.)),
+            2,
+            self.p.accent,
+        );
+        if response.hovered() && now.duration_ms > 0 {
+            if let Some(pos) = response.hover_pos() {
+                let ms = (now.duration_ms as f32 * ((pos.x - r.left()) / width).clamp(0., 1.))
+                    as i64;
+                response.clone().on_hover_text_at_pointer(format!(
+                    "{} / {}",
+                    clock(ms),
+                    clock(now.duration_ms)
+                ));
+            }
+        }
+        let origin = response.id.with("seek-origin");
+        if response.drag_started() {
+            ui.data_mut(|d| d.insert_temp(origin, now.attempt));
+        }
+        let same_drag = response.drag_stopped() && ui.data(|d| d.get_temp::<u64>(origin)) == Some(now.attempt);
+        if (response.clicked() || same_drag) && now.duration_ms > 0 {
+            if let Some(target) = pointer {
+                let ms = (now.duration_ms as f64 * f64::from(target)) as i64;
+                self.s.player.seek_displayed(now.attempt, ms, target >= 1.);
+            }
+        }
+    }
+    fn controls(&mut self, ui: &mut Ui, now: &PlayerSnapshot, full: bool) {
+        let p = self.s.player.clone();
+        if full
+            && toggle_icon(
+                ui,
+                "shuffle",
+                if now.shuffle {
+                    "Выключить перемешивание"
+                } else {
+                    "Перемешать"
+                },
+                now.shuffle,
+            )
+        {
+            p.set_shuffle(!now.shuffle)
+        }
+        if icon(ui, "skip_previous", "Предыдущий") {
+            p.previous()
+        }
+        if play_button(ui, now.playing, self.p) {
+            if now.track.is_some() {
+                p.toggle_play()
+            } else {
+                self.start_wave()
+            }
+        }
+        if icon(ui, "skip_next", "Следующий") {
+            p.next()
+        }
+        if full
+            && toggle_icon(
+                ui,
+                if now.repeat.as_str() == "one" {
+                    "repeat_one"
+                } else {
+                    "repeat"
+                },
+                match now.repeat.as_str() {
+                    "one" => "Повтор трека",
+                    "all" => "Повтор очереди",
+                    _ => "Повтор выключен",
+                },
+                now.repeat.as_str() != "off",
+            )
+        {
+            p.cycle_repeat()
+        }
+    }
+    pub fn transport(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(width, 46.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.spacing_mut().button_padding = vec2(4., 4.);
+                self.controls(ui, now, width > 700.);
+                if width > 445.
+                    && self
+                        .art
+                        .draw(ui, &now.cover_file, 46., self.p)
+                        .on_hover_text("Сейчас играет")
+                        .clicked()
+                {
+                    self.go(Page::Playing)
+                }
+                let right = if width > 850. {
+                    if now.track.is_some() { 364. } else { 328. }
+                } else if width > 550. {
+                    if now.track.is_some() { 150. } else { 112. }
+                } else {
+                    40.
+                };
+                let text_width = (ui.available_width() - right).max(48.);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 45.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_width);
+                        ui.spacing_mut().item_spacing.y = 1.;
+                        let title = now
+                            .track
+                            .as_ref()
+                            .map(|t| {
+                                if t.artists.trim().is_empty() {
+                                    t.title.trim().to_owned()
+                                } else {
+                                    format!("{}  ·  {}", t.title.trim(), t.artists.trim())
+                                }
+                            })
+                            .unwrap_or_else(|| "Выберите трек".into());
+                        ui.horizontal(|ui| {
+                            let replaced = now.codec == "S3"
+                                && now.error_text.is_empty()
+                                && now.track.is_some()
+                                && !now.buffering;
+                            if replaced && text_width >= 180. {
+                                ui.label(
+                                    RichText::new("Заменено")
+                                        .size(12.)
+                                        .strong()
+                                        .color(self.p.accent),
+                                )
+                                .on_hover_text("Играет версия из хранилища");
+                            }
+                            let text_width = text_width
+                                - if replaced && text_width >= 180. {
+                                    78.
+                                } else {
+                                    0.
+                                };
+                            let timed = text_width > 235. && now.duration_ms > 0;
+                            let width = if timed { text_width - 107. } else { text_width };
+                            if ui
+                                .allocate_ui_with_layout(
+                                    vec2(width, 20.),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(width);
+                                        ui.add(
+                                            Label::new(RichText::new(&title).strong())
+                                                .halign(Align::Min)
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .on_hover_text(&title)
+                                .clicked()
+                            {
+                                self.go(Page::Playing);
+                            }
+                            if timed {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} / {}",
+                                            clock(now.position_ms),
+                                            clock(now.duration_ms)
+                                        ))
+                                        .size(12.)
+                                        .color(self.p.muted),
+                                    );
+                                });
+                            }
+                        });
+                        self.progress(ui, now);
+                    },
+                );
+                if width > 550. {
+                    if let Some(t) = &now.track {
+                        let liked = self.smoke || self.s.library.is_liked(&t.track_id);
+                        if ui
+                            .add_sized(
+                                [32., 32.],
+                                Button::new(heart(liked, 22.).color(if liked {
+                                    self.p.accent
+                                } else {
+                                    self.p.ink
+                                }))
+                                .frame(false),
+                            )
+                            .on_hover_text(if liked {
+                                "Убрать из любимых"
+                            } else {
+                                "Добавить в любимые"
+                            })
+                            .clicked()
+                        {
+                            self.s.library.toggle_like(t.clone())
+                        }
+                    }
+                    if icon(ui, "lyrics", if cfg!(target_os = "macos") { "Показать или скрыть текст песни · Cmd+L" } else { "Показать или скрыть текст песни · Ctrl+L" })
+                    {
+                        self.go(Page::Lyrics)
+                    }
+                    if icon(ui, "queue_music", "Открыть очередь воспроизведения")
+                    {
+                        self.go(Page::Queue)
+                    }
+                }
+                if icon(ui, "collapse_content", "Перейти в мини-плеер") {
+                    self.enter_mini(ui.ctx());
+                }
+                if width > 850. {
+                    self.volume(ui, now, 118.);
+                }
+            },
+        );
+        if width <= 850. {
+            ui.horizontal(|ui| self.volume(ui, now, (width - 114.).max(60.)));
+        }
+    }
+    fn volume(&self, ui: &mut Ui, now: &PlayerSnapshot, width: f32) {
+        let key = Id::new("last-audible");
+        let mut v = now.volume;
+        if v > 0. {
+            ui.data_mut(|d| d.insert_temp(key, v));
+        }
+        let before = v;
+        if icon(
+            ui,
+            if v == 0. {
+                "volume_off"
+            } else if v < 0.5 {
+                "volume_down"
+            } else {
+                "volume_up"
+            },
+            if v == 0. {
+                "Включить звук"
+            } else {
+                "Выключить звук"
+            },
+        ) {
+            v = if v > 0. {
+                0.
+            } else {
+                ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(0.5)
+            };
+        }
+        ui.spacing_mut().slider_width = width;
+        let slider = ui
+            .scope(|ui| {
+                ui.set_opacity(0.);
+                ui.add(
+                    Slider::new(&mut v, 0.0..=1.)
+                        .step_by(0.01)
+                        .show_value(false)
+                        .handle_shape(eframe::egui::style::HandleShape::Rect {
+                            aspect_ratio: 0.48,
+                        }),
+                )
+            })
+            .inner;
+        if slider.hovered() && self.page != Page::Mini {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll != 0. {
+                v = (v + 0.05 * scroll.signum() as f64).clamp(0., 1.);
+            }
+        }
+        let rail = slider.rect.shrink2(vec2(5., 0.));
+        let y = rail.center().y;
+        let x = rail.left() + rail.width() * v as f32;
+        let painter = ui.painter();
+        if x > rail.left() + 5. {
+            painter.line_segment(
+                [rail.left_center(), pos2(x - 5., y)],
+                Stroke::new(6_f32, self.p.accent),
+            );
+        }
+        if x < rail.right() - 5. {
+            painter.line_segment(
+                [pos2(x + 5., y), rail.right_center()],
+                Stroke::new(6_f32, self.p.muted.gamma_multiply(0.52)),
+            );
+        }
+        if slider.hovered() || slider.has_focus() {
+            painter.circle_filled(pos2(x, y), 13., self.p.accent.gamma_multiply(0.22));
+        }
+        painter.rect_filled(
+            Rect::from_center_size(pos2(x, y), vec2(4., 20.)),
+            2.,
+            self.p.accent,
+        );
+        if v != before {
+            self.s.settings.set(K::Volume, V::Float(v));
+        }
+        ui.add_sized(
+            [48., 26.],
+            Label::new(
+                RichText::new(format!("{:.0}%", v * 100.))
+                    .strong()
+                    .color(self.p.ink),
+            ),
+        );
+    }
+    fn mini_menu(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
+        if ui.selectable_label(now.shuffle, "Перемешивать").clicked() {
+            self.s.player.set_shuffle(!now.shuffle);
+            ui.close_menu();
+        }
+        let repeat = match now.repeat.as_str() {
+            "one" => "Повтор трека",
+            "all" => "Повтор очереди",
+            _ => "Повтор выключен",
+        };
+        if ui.button(repeat).clicked() {
+            self.s.player.cycle_repeat();
+            ui.close_menu();
+        }
+        if ui.button("Развернуть").clicked() {
+            self.restore(ui.ctx());
+            ui.close_menu();
+        }
+    }
+    pub fn mini(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
+        let card = ui.available_height() > 310.;
+        if !card { self.request_cover(400); }
+        if card {
+            self.art.paint_background(
+                ui,
+                ui.max_rect().expand(8.),
+                self.p,
+                &self.s.settings,
+                &self.motion,
+            );
+        }
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll != 0. {
+            self.s.settings.set(
+                K::Volume,
+                V::Float((now.volume + scroll.signum() as f64 * 0.05).clamp(0., 1.)),
+            );
+        }
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.spacing_mut().button_padding = vec2(3., 3.);
+        ui.horizontal(|ui| {
+            if !card {
+                self.art
+                    .draw(ui, &now.cover_file, 52., self.p)
+                    .context_menu(|ui| self.mini_menu(ui, now));
+            }
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 133.).max(48.));
+                ui.add(
+                    Label::new(
+                        now.track
+                            .as_ref()
+                            .map(|t| t.title.as_str())
+                            .unwrap_or("Lunavo"),
+                    )
+                    .truncate(),
+                );
+                if let Some(t) = &now.track {
+                    ui.add(Label::new(RichText::new(&t.artists).color(self.p.muted)).truncate());
+                }
+            });
+            if toggle_icon(ui, "push_pin", "Поверх остальных окон", self.pinned)
+            {
+                self.pinned = !self.pinned;
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::WindowLevel(if self.pinned {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    }));
+            }
+            if icon(
+                ui,
+                if card { "collapse_content" } else { "album" },
+                if card {
+                    "Компактная панель"
+                } else {
+                    "Карточка трека"
+                },
+            ) {
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::InnerSize(if card {
+                        vec2(450., window::MINI_HEIGHT)
+                    } else {
+                        vec2(410., 560.)
+                    }));
+            }
+            if icon(ui, "expand_content", "Развернуть") {
+                self.restore(ui.ctx())
+            }
+        });
+        if card {
+            let size = (ui.available_height() - 132.)
+                .min(ui.available_width() - 30.)
+                .max(90.);
+            self.request_cover(cover_target(size, ui.ctx().pixels_per_point(), ui.input(|i| i.max_texture_side)));
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.);
+                let cover = self.art.draw(ui, &now.cover_file, size, self.p);
+                cover.context_menu(|ui| self.mini_menu(ui, now));
+                if cover.clicked() {
+                    if now.track.is_some() {
+                        self.s.player.toggle_play()
+                    } else {
+                        if self.s.auth.snapshot().account.is_none() {
+                            self.restore(ui.ctx());
+                        }
+                        self.start_wave()
+                    }
+                }
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    ui.label(clock(now.position_ms));
+                    if let Some(t) = &now.track {
+                        let liked = self.smoke || self.s.library.is_liked(&t.track_id);
+                        if ui
+                            .add_sized(
+                                [32., 32.],
+                                Button::new(heart(liked, 22.).color(if liked {
+                                    self.p.accent
+                                } else {
+                                    self.p.ink
+                                }))
+                                .frame(false),
+                            )
+                            .on_hover_text(if liked {
+                                "Убрать из любимых"
+                            } else {
+                                "Добавить в любимые"
+                            })
+                            .clicked()
+                        {
+                            self.s.library.toggle_like(t.clone());
+                        }
+                        if icon(ui, "thumb_down", "Не нравится и пропустить") {
+                            self.s.library.dislike(t.clone());
+                            self.s.player.next();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(clock(now.duration_ms));
+                    });
+                });
+            });
+        }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 46.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                self.controls(ui, now, false);
+                self.volume(ui, now, (ui.available_width() - 100.).clamp(42., 150.));
+            },
+        );
+        self.progress(ui, now);
+    }
+    pub fn lyrics(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool) {
+        let mut l = self.s.lyrics.snapshot();
+        if self.smoke {
+            let scenario = std::env::args().nth(2).unwrap_or_default();
+            l.track_id = "test-0".into();
+            l.status = match scenario.as_str() {
+                "loading" => ym_services::LyricsStatus::Loading,
+                "missing" => ym_services::LyricsStatus::NotFound,
+                _ => ym_services::LyricsStatus::Ok,
+            };
+            if scenario.starts_with("lyrics") {
+                l.lines = Arc::new(
+                    [
+                        "Проверка читаемости предыдущей строки",
+                        "Подсветка текущей строки",
+                        "Следующая строка текста",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let t = 82. + i as f64 * 4.;
+                        ym_lyrics::Line::Words {
+                            t,
+                            e: t + 4.,
+                            w: vec![ym_lyrics::Word {
+                                x: x.into(),
+                                s: t,
+                                e: t + 4.,
+                                p: None,
+                            }],
+                            i: false,
+                        }
+                    })
+                    .collect(),
+                );
+            }
+        }
+        let same = now.track.as_ref().is_some_and(|t| t.track_id == l.track_id);
+        let bg = if in_dock {
+            self.p.panel
+        } else {
+            self.p.bg
+        };
+        let ink = readable(self.p.ink, bg);
+        let muted = readable(bg.lerp_to_gamma(ink, 0.70), bg);
+        let accent = readable(self.p.accent, bg);
+        if !in_dock {
+            ui.heading("Текст");
+        }
+        if now.track.is_none() {
+            ui.colored_label(muted, "Включите трек, чтобы увидеть текст.");
+            return;
+        }
+        if let Some(message) = lyrics_message(same, l.status, l.lines.is_empty()) {
+            ui.horizontal(|ui| {
+                if message == "Поиск текста" {
+                    ui.spinner();
+                }
+                ui.colored_label(ink, message);
+            });
+            return;
+        }
+        if !l.source.is_empty() {
+            ui.colored_label(muted, l.source);
+        }
+        if l.kind == "plain" {
+            ui.label("Текст без синхронизации");
+            ScrollArea::vertical()
+                .id_salt(("plain", &l.track_id, now.attempt))
+                .show(ui, |ui| {
+                    for line in l.lines.iter() {
+                        ui.label(RichText::new(line.text()).size(18.).color(ink));
+                    }
+                });
+            return;
+        }
+        let follow = ui.id().with(("follow", &l.track_id, now.attempt));
+        let current = ui.id().with(("active", &l.track_id, now.attempt));
+        let clock = ui.input(|i| i.time);
+        if ui.rect_contains_pointer(ui.available_rect_before_wrap())
+            && ui.input(|i| i.raw_scroll_delta.y != 0.)
+        {
+            ui.data_mut(|d| {
+                d.insert_temp(follow, clock + 4.);
+                d.remove::<usize>(current);
+            });
+        }
+        let paused = ui.data(|d| d.get_temp::<f64>(follow).unwrap_or_default() > clock);
+        let edge = (ui.available_height() * 0.43).max(0.);
+        ScrollArea::vertical()
+            .id_salt(("lyrics", &l.track_id, now.attempt))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 16.;
+                ui.add_space(edge);
+                let running = now.playing && !now.buffering;
+                let id = ui.id().with(("lyrics-clock", &l.track_id, now.attempt));
+                let time = ui.data_mut(|d| {
+                    let state =
+                        d.get_temp_mut_or_insert_with(id, || (now.position_ms, clock, running));
+                    if state.0 != now.position_ms || state.2 != running {
+                        *state = (now.position_ms, clock, running);
+                    }
+                    state.0 as f64 / 1000.
+                        + if running {
+                            (clock - state.1).clamp(0., 0.30)
+                        } else {
+                            0.
+                        }
+                });
+                if running {
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
+                let at = time + if running { 0.25 } else { 0. };
+                for (i, line) in l.lines.iter().enumerate() {
+                    let active = at >= line.start() && at < line.end();
+                    let emphasis = ui.ctx().animate_bool_with_time(
+                        ui.id().with((&l.track_id, i)),
+                        active,
+                        0.15,
+                    );
+                    let mut job = eframe::egui::text::LayoutJob::default();
+                    let mut append = |text: &str, color| {
+                        job.append(
+                            text,
+                            0.,
+                            TextFormat {
+                                font_id: FontId::proportional(25.),
+                                color,
+                                ..Default::default()
+                            },
+                        )
+                    };
+                    match line {
+                        ym_lyrics::Line::Gap { .. } => append("• • •", accent),
+                        ym_lyrics::Line::Words { w, .. } => {
+                            for word in w {
+                                append(
+                                    &word.x,
+                                    muted.lerp_to_gamma(
+                                        muted
+                                            .lerp_to_gamma(
+                                                accent,
+                                                ((time - word.s + 0.08) / 0.16).clamp(0., 1.)
+                                                    as f32,
+                                            )
+                                            .lerp_to_gamma(
+                                                ink,
+                                                ((time - word.e) / 0.18).clamp(0., 1.) as f32,
+                                            ),
+                                        emphasis,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    let response = ui.add(Label::new(job).sense(Sense::click()));
+                    if response.clicked() {
+                        self.s.player.seek_displayed(now.attempt, (line.start() * 1000.) as i64, false)
+                    }
+                    if active {
+                        if paused {
+                            continue;
+                        }
+                        let id = current;
+                        if ui.data_mut(|d| d.get_temp::<usize>(id)) != Some(i) {
+                            response.scroll_to_me_animation(
+                                Some(Align::Center),
+                                style::ScrollAnimation::new(1150., emath::Rangef::new(0.18, 0.28)),
+                            );
+                            ui.data_mut(|d| d.insert_temp(id, i));
+                        }
+                    }
+                }
+                ui.add_space(edge);
+            });
+    }
+    pub fn playing(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 42.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if icon(ui, "keyboard_arrow_down", "Назад") {
+                    self.back()
+                }
+                ui.heading("Сейчас играет");
+                if now.buffering {
+                    ui.spinner();
+                } else if ui.available_width() > 200. {
+                    if now.codec == "S3" && now.error_text.is_empty() {
+                        ui.colored_label(self.p.accent, "Заменено");
+                    } else if now.codec != "S3" {
+                        ui.weak(&now.codec);
+                    }
+                }
+                if let Some(t) = &now.track {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        ui.spacing_mut().interact_size = vec2(40., 40.);
+                        ui.spacing_mut().button_padding = vec2(0., 0.);
+                        ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(20);
+                        ui.visuals_mut().widgets.hovered.corner_radius = CornerRadius::same(20);
+                        ui.visuals_mut().widgets.active.corner_radius = CornerRadius::same(20);
+                        menu::menu_custom_button(
+                            ui,
+                            Button::new(symbol("more_horiz", 22.))
+                                .min_size(vec2(40., 40.))
+                                .fill(self.p.high)
+                                .corner_radius(20),
+                            |ui| {
+                                ui.spacing_mut().interact_size = vec2(120., 30.);
+                                ui.spacing_mut().button_padding = vec2(10., 4.);
+                                self.context(ui, t);
+                            },
+                        )
+                        .response
+                        .on_hover_text("Действия с треком");
+                        let liked = self.smoke || self.s.library.is_liked(&t.track_id);
+                        if ui
+                            .add_sized(
+                                [40., 40.],
+                                Button::new(heart(liked, 22.).color(if liked {
+                                    self.p.on
+                                } else {
+                                    self.p.ink
+                                }))
+                                .fill(if liked { self.p.accent } else { self.p.high })
+                                .corner_radius(20),
+                            )
+                            .on_hover_text(if liked {
+                                "Убрать из любимых"
+                            } else {
+                                "Нравится"
+                            })
+                            .clicked()
+                        {
+                            self.s.library.toggle_like(t.clone());
+                        }
+                    });
+                }
+            },
+        );
+        let size = (ui.available_height() - 164.)
+            .min(ui.available_width() * 0.75)
+            .max(64.);
+        self.request_cover(cover_target(size, ui.ctx().pixels_per_point(), ui.input(|i| i.max_texture_side)));
+        ui.vertical_centered(|ui| {
+            let target = if now.levels_wanted && now.playing && !now.buffering {
+                now.level.clamp(0., 1.) as f32
+            } else {
+                0.
+            };
+            let dt = ui.input(|i| i.stable_dt.min(0.08));
+            let pulse = ui.data_mut(|d| {
+                let level = d.get_temp_mut_or_insert_with(Id::new("cover-envelope"), || 0_f32);
+                let tau = if target > *level { 0.065 } else { 0.29 };
+                *level += (target - *level) * (1. - (-dt / tau).exp());
+                *level
+            });
+            if (pulse - target).abs() > 0.002 {
+                ui.ctx().request_repaint();
+            }
+            let pad = size * 0.023 * (1. - pulse);
+            ui.add_space(pad);
+            let tile = size - 2. * pad;
+            let response = self.art.draw(ui, &now.cover_file, tile, self.p);
+            if self.s.settings.get_bool(K::CoverSpin) {
+                let r = response.rect.expand(5.);
+                let radius = cover_radius(tile) as f32 + 5.;
+                let painter = ui.painter();
+                painter.rect_stroke(
+                    r,
+                    radius as u8,
+                    Stroke::new(1.5_f32, self.p.accent.gamma_multiply(0.65)),
+                    StrokeKind::Middle,
+                );
+                if now.playing {
+                    // Follow the same rounded rectangle, including its straight sections.
+                    let side = r.width() - 2. * radius;
+                    let arc = radius * TAU / 4.;
+                    let point = |u: f32| {
+                        let q = u.rem_euclid(1.) * 4.;
+                        let angle = q.floor() * TAU / 4.;
+                        let d = q.fract() * (side + arc);
+                        let mut v = vec2(d.min(side) - side / 2., -side / 2.);
+                        let a = (d - side).max(0.) / radius - TAU / 4.;
+                        v += Vec2::angled(a) * radius;
+                        r.center() + emath::Rot2::from_angle(angle) * v
+                    };
+                    let phase = self.motion.phase * 0.035;
+                    let path = (0..=48).map(|i| point(phase + i as f32 / 320.)).collect();
+                    painter.add(Shape::line(path, Stroke::new(2.5_f32, self.p.accent)));
+                }
+            }
+            ui.add_space(pad);
+            if let Some(t) = &now.track {
+                ui.add(Label::new(RichText::new(&t.title).size(27.).strong()).truncate())
+                    .on_hover_text(&t.title);
+                if t.artist_refs.len() > 1 {
+                    menu::menu_custom_button(ui, Button::new(&t.artists).truncate(), |ui| {
+                        for a in &t.artist_refs {
+                            if ui.button(&a.name).clicked() {
+                                self.artist(a.id.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    }).response.on_hover_text(&t.artists);
+                } else if let Some(a) = t.artist_refs.first() {
+                    if ui.add(Label::new(RichText::new(&t.artists).color(self.p.accent))
+                        .truncate().sense(Sense::click())).on_hover_text(&t.artists).clicked() {
+                        self.artist(a.id.clone());
+                    }
+                } else {
+                    ui.add(Label::new(&t.artists).truncate());
+                }
+                if !t.album_id.is_empty()
+                    && ui
+                        .add(
+                            Label::new(RichText::new(&t.album).color(self.p.muted))
+                                .truncate()
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text("Открыть альбом")
+                        .clicked()
+                {
+                    self.album(t.album_id.clone());
+                }
+            }
+            if now.track.is_none() {
+                if ui.button("Запустить мою волну").clicked() {
+                    self.start_wave();
+                }
+                return;
+            }
+            if !now.error_text.is_empty() {
+                ui.colored_label(self.p.ink, &now.error_text);
+                if ui.button("Повторить воспроизведение").clicked() { self.s.player.play(); }
+            }
+            ui.weak(format!(
+                "{} / {}",
+                clock(now.position_ms),
+                clock(now.duration_ms)
+            ));
+        });
+    }
+}
+
+#[test]
+fn orbit_spacing() {
+    let ps = orbit(Rect::from_min_size(Pos2::ZERO, vec2(840., 410.)), 21);
+    for pair in ps.windows(2) {
+        assert!(pair[0].distance(pair[1]) > 86.)
+    }
+}

@@ -1,0 +1,193 @@
+name: Lunavo Android signed APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: Expected APK versionName (X.Y.Z)
+        required: true
+        type: string
+        default: '0.4.3'
+      version_code:
+        description: Expected APK versionCode (increase with each update)
+        required: true
+        type: string
+        default: '25'
+
+  workflow_call:
+    inputs:
+      version_name:
+        required: true
+        type: string
+      version_code:
+        required: true
+        type: string
+    secrets:
+      LUNAVO_YM_CLIENT_ID:
+        required: true
+      LUNAVO_YM_CLIENT_SECRET:
+        required: true
+      LUNAVO_YM_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_KEY:
+        required: true
+      LUNAVO_YM_LYRICS_SIGN_KEY:
+        required: true
+      LUNAVO_ANDROID_RELEASE_KEYSTORE_B64:
+        required: true
+      LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+# The signing key is never exposed to pull requests or Gradle/build scripts.
+concurrency:
+  group: lunavo-android-release-signing
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' &&
+      github.triggering_actor == 'vsevolodezz' &&
+      github.ref == 'refs/heads/main'
+    # The 24.04 runner image includes Android SDK; 26.04 (ubuntu-latest) does not.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:?Android SDK is missing from this runner}"
+          if [[ ! -f "$sdk/platforms/android-37.0/android.jar" || ! -x "$sdk/build-tools/36.0.0/aapt2" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'platforms;android-37.0' 'build-tools;36.0.0'
+          fi
+          test -f "$sdk/platforms/android-37.0/android.jar"
+          test -x "$sdk/build-tools/36.0.0/aapt2"
+      - name: Run Android unit tests without OAuth configuration
+        working-directory: android
+        run: ./gradlew --no-daemon --no-configuration-cache --no-build-cache :app:testDebugUnitTest
+      - name: Build unsigned release APK
+        working-directory: android
+        # App-side OAuth configuration is recoverable from the APK; secrets keep it out of source control.
+        env:
+          LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+          LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+          LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+          LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+          LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+          LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+        run: ./gradlew --no-daemon --no-configuration-cache --no-build-cache :app:assembleRelease
+      - name: Stage signing input
+        run: |
+          mkdir -p signing-input
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk signing-input/input.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-signing-input-not-for-install
+          path: signing-input/input.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Stable Android signing
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' &&
+      github.triggering_actor == 'vsevolodezz' &&
+      github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:?Android SDK is missing from this runner}"
+          tools="$sdk/build-tools/36.0.0"
+          if [[ ! -x "$tools/aapt" || ! -x "$tools/apksigner" || ! -x "$tools/zipalign" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          fi
+          test -x "$tools/aapt" && test -x "$tools/apksigner" && test -x "$tools/zipalign"
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-signing-input-not-for-install
+          path: signing-input
+      - name: Sign and validate exact authorized certificate
+        shell: bash
+        env:
+          LUNAVO_ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.LUNAVO_ANDROID_RELEASE_KEYSTORE_B64 }}
+          LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          EXPECTED_VERSION_NAME: ${{ inputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$EXPECTED_VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid expected versionName'
+          [[ "$EXPECTED_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || fail 'Invalid expected versionCode'
+          (( EXPECTED_VERSION_CODE >= 20 && EXPECTED_VERSION_CODE <= 2100000000 )) || fail 'Expected versionCode is out of range'
+          [[ -n "$LUNAVO_ANDROID_RELEASE_KEYSTORE_B64" && -n "$LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD" ]] || fail 'Release signing secrets are not configured'
+          key_b64="$LUNAVO_ANDROID_RELEASE_KEYSTORE_B64"
+          key_password="$LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD"
+          unset LUNAVO_ANDROID_RELEASE_KEYSTORE_B64 LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          validate_apk() {
+            local badging identity
+            badging="$("$tools/aapt" dump badging "$1")"
+            identity="$(printf '%s\n' "$badging" | sed -nE "s/^package: name='(app[.]lunavo[.]android)' versionCode='([0-9]+)' versionName='([0-9]+[.][0-9]+[.][0-9]+)'.*$/\1 \2 \3/p")"
+            [[ "$identity" == "app.lunavo.android $EXPECTED_VERSION_CODE $EXPECTED_VERSION_NAME" ]] || fail 'APK package or version does not match the approved build'
+            if grep -q '^application-debuggable' <<< "$badging"; then fail 'Refusing to release-sign a debuggable APK'; fi
+            "$tools/zipalign" -c -P 16 4 "$1"
+          }
+          input=signing-input/input.apk
+          validate_apk "$input"
+          key="$(mktemp "$RUNNER_TEMP/lunavo-release.XXXXXXXX.p12")"
+          trap 'rm -f -- "$key"' EXIT
+          trap 'exit 1' HUP INT TERM
+          chmod 600 "$key"
+          printf '%s' "$key_b64" | base64 --decode > "$key"
+          unset key_b64
+          mkdir -p dist
+          apk=dist/Lunavo.apk
+          LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD="$key_password" \
+            "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias lunavo-release \
+            --ks-pass env:LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD --key-pass env:LUNAVO_ANDROID_RELEASE_KEYSTORE_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true \
+            --v3-signing-enabled false --v4-signing-enabled false \
+            --out "$apk" "$input"
+          unset key_password
+          rm -f -- "$key"
+          report="$("$tools/apksigner" verify --verbose --print-certs "$apk")"
+          grep -Eq '^Verified using v2 scheme .*: true$' <<< "$report" || fail 'APK v2 signature verification failed'
+          grep -Fxq 'Number of signers: 1' <<< "$report" || fail 'Unexpected number of APK signers'
+          expected='8309504ef5fee7188b27a74f23ca087693e3b64835b1331db26633f618a51bb6'
+          actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          [[ "$actual" == "$expected" ]] || fail 'APK signing certificate mismatch'
+          validate_apk "$apk"
+          printf 'Verified signer SHA-256: %s\n' "$actual"
+          printf 'Verified package app.lunavo.android versionName=%s versionCode=%s\n' "$EXPECTED_VERSION_NAME" "$EXPECTED_VERSION_CODE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lunavo-android-signed
+          path: dist/Lunavo.apk
+          if-no-files-found: error
+          retention-days: 30

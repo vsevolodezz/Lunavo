@@ -1,0 +1,17 @@
+#pragma once
+static double limitTime(double x, double low, double high) {
+  return x < low ? low : x > high ? high : x;
+}
+static double sungEnd(double start, double next, unsigned long chars) {
+  double end = start + limitTime(chars * 0.085 + 0.4, 1.2, 9);
+  if (next > start && next - 0.05 < end)
+    end = next - 0.05;
+  return end <= start ? start + 0.5 : end;
+}
+static double blendWord(double now, double start, double end) {
+  return limitTime((now - start + 0.08) / 0.16, 0, 1) *
+         (1 - limitTime((now - end) / 0.18, 0, 1));
+}
+static double lineTravel(double distance) {
+  return limitTime((distance < 0 ? -distance : distance) / 1150., 0.18, 0.28);
+}

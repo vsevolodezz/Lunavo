@@ -1,0 +1,98 @@
+name: Lunavo iPhone
+on:
+  pull_request:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/iphone.yml']
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      LUNAVO_YM_CLIENT_ID:
+        required: true
+      LUNAVO_YM_CLIENT_SECRET:
+        required: true
+      LUNAVO_YM_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_KEY:
+        required: true
+      LUNAVO_YM_LYRICS_SIGN_KEY:
+        required: true
+permissions:
+  contents: read
+jobs:
+  ios:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: clang -Wall -Werror -O2 ios/test_eq.c -o /tmp/lunavo-eq && /tmp/lunavo-eq
+      - run: |
+          clang -Wall -Werror -O2 ios/test_lyric_route.c -o /tmp/lunavo-route && /tmp/lunavo-route
+          clang -Wall -Werror -O2 ios/test_lyric_timing.c -o /tmp/lunavo-timing && /tmp/lunavo-timing
+          clang -Wall -Werror -O2 ios/test_s3.c -o /tmp/lunavo-s3 && /tmp/lunavo-s3
+          clang -Wall -Werror -O2 ios/test_visual.c -o /tmp/lunavo-visual && /tmp/lunavo-visual
+          clang -Wall -Werror -O2 ios/test_release.c -o /tmp/lunavo-release && /tmp/lunavo-release
+          clang -Wall -Werror -O2 ios/test_playback_quality.c -o /tmp/lunavo-quality && /tmp/lunavo-quality
+          clang -Wall -Werror -O2 ios/test_track_actions_policy.c -o /tmp/lunavo-track-policy && /tmp/lunavo-track-policy
+      - run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_track_actions_model.m -o /tmp/lunavo-track-model && /tmp/lunavo-track-model
+      - run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_saynex_catalog.m -o /tmp/lunavo-catalog && /tmp/lunavo-catalog
+      - run: clang -Wall -Werror -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO ios/test_cover_decode.m -o /tmp/lunavo-cover && /tmp/lunavo-cover
+      - run: node ios/material/test_theme.cjs
+      - run: python3 ios/test_private_compile.py
+      - name: Build smoke-test IPA with inert configuration
+        env:
+          LUNAVO_YM_CLIENT_ID: fixture1
+          LUNAVO_YM_CLIENT_SECRET: fixture2
+          LUNAVO_YM_CLIENT: fixture3
+          LUNAVO_YM_SIGN_CLIENT: fixture4
+          LUNAVO_YM_SIGN_KEY: fixture5
+          LUNAVO_YM_LYRICS_SIGN_KEY: fixture6
+        run: python3 ios/build.py
+      - name: Launch offline native client in iPhone Simulator
+        env:
+          LUNAVO_YM_CLIENT_ID: fixture1
+          LUNAVO_YM_CLIENT_SECRET: fixture2
+          LUNAVO_YM_CLIENT: fixture3
+          LUNAVO_YM_SIGN_CLIENT: fixture4
+          LUNAVO_YM_SIGN_KEY: fixture5
+          LUNAVO_YM_LYRICS_SIGN_KEY: fixture6
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          app=target/sim/Lunavo.app
+          mkdir -p "$app"
+          unzip -q target/Lunavo-unsigned.ipa -d target/sim
+          cp target/sim/Payload/Lunavo.app/* "$app/"
+          plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneSimulator "$app/Info.plist"
+          python3 ios/private_compile.py xcrun --sdk iphonesimulator clang -target "$(uname -m)-apple-ios15.0-simulator" -DWITH_APPLE_SDK -fobjc-arc -fblocks -DLUNAVO_CI_OFFLINE ios/main.m -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework AVFoundation -framework Security -framework CoreFoundation -framework MediaPlayer -framework MediaToolbox -framework JavaScriptCore -framework ImageIO -o "$app/Lunavo"
+          codesign --force --sign - "$app"
+          xcrun simctl install "$device" "$app"
+          pid=$(xcrun simctl launch "$device" com.vsevolodezz.lunavo | awk '{print $NF}')
+          sleep 8
+          xcrun simctl io "$device" screenshot target/launch.png
+          kill -0 "$pid"
+      - name: Build sideload IPA for distribution
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          LUNAVO_YM_CLIENT_ID: ${{ secrets.LUNAVO_YM_CLIENT_ID }}
+          LUNAVO_YM_CLIENT_SECRET: ${{ secrets.LUNAVO_YM_CLIENT_SECRET }}
+          LUNAVO_YM_CLIENT: ${{ secrets.LUNAVO_YM_CLIENT }}
+          LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
+          LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
+          LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+        run: |
+          python3 ios/build.py
+          mv target/Lunavo-unsigned.ipa target/Lunavo.ipa
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: lunavo-iphone
+          path: target/Lunavo.ipa
+          if-no-files-found: error

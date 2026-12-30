@@ -1,0 +1,869 @@
+mod catalog;
+mod design;
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop;
+mod window;
+mod player;
+mod playlists;
+mod recent;
+mod updates;
+mod settings;
+use design::*;
+use eframe::egui::*;
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+use ym_api::items::{PlayContext, TrackItem};
+use ym_platform::{SettingKey as K, SettingValue as V, SettingsStore};
+use ym_player::PlayerSnapshot;
+use ym_services::{AuthState, PlaylistKey, SearchKind, SearchResults, Services, ServicesOptions};
+
+pub fn run() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _guard = rt.enter();
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    if !smoke && rt.block_on(ym_platform::single_instance::raise_running_instance()) {
+        return Ok(());
+    }
+    let listener = if smoke {
+        None
+    } else {
+        rt.block_on(ym_platform::InstanceListener::start()).ok()
+    };
+    let settings = if smoke {
+        SettingsStore::in_memory()
+    } else {
+        SettingsStore::open(None)
+    };
+    settings::migrate_bass_preset(&settings);
+    let scenario = if smoke {
+        std::env::args().nth(2).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if scenario == "glass" {
+        settings.set(K::BackdropMode, V::Str("glass".into()));
+        settings.set(K::AmbientBackground, V::Bool(true));
+    }
+    if scenario == "tray-exit" {
+        settings.set(K::CloseToTray, V::Bool(true));
+    }
+    if scenario == "light" || scenario == "lyrics-light" {
+        settings.set(K::ThemeMode, V::Str("light".into()));
+    }
+    let services = Services::start(
+        rt.handle(),
+        settings.clone(),
+        ServicesOptions {
+            persist_session: !smoke,
+            enable_mpris: false,
+            no_report: smoke || std::env::var_os("YAMUSIC_NO_REPORT").is_some(),
+        },
+    )?;
+    let (enabled, bands) = settings::equalizer(&settings);
+    if enabled {
+        services.player.set_equalizer(bands);
+    }
+    if !smoke {
+        services.auth.start()
+    }
+    let viewport = ViewportBuilder::default()
+        .with_inner_size([
+            settings.get_int(K::WindowWidth).clamp(480, 3840) as f32,
+            settings.get_int(K::WindowHeight).clamp(400, 2160) as f32,
+        ])
+        .with_min_inner_size([370., window::MINI_HEIGHT])
+        .with_icon(moon_icon());
+    #[cfg(windows)]
+    let viewport = viewport.with_decorations(false);
+    // Keep an AppKit titled, resizable NSWindow for native fullscreen Spaces,
+    // but draw the entire content (including its title bar) ourselves.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_title_shown(false).with_titlebar_shown(false)
+        .with_titlebar_buttons_shown(false).with_fullsize_content_view(true);
+    let pos = (settings.get_int(K::WindowX), settings.get_int(K::WindowY));
+    let viewport = if !smoke
+        && pos.0 != ym_platform::settings::WINDOW_POS_UNSET
+        && pos.1 != ym_platform::settings::WINDOW_POS_UNSET
+    {
+        viewport.with_position([pos.0 as f32, pos.1 as f32])
+    } else {
+        viewport
+    }
+    .with_maximized(!smoke && settings.get_bool(K::WindowMaximized));
+    let viewport = match scenario.as_str() {
+        "stress" => viewport.with_inner_size([375., 540.]),
+        "card" => viewport.with_inner_size([410., 560.]),
+        "mini" => viewport.with_inner_size([450., window::MINI_HEIGHT]),
+        "compact" => viewport.with_inner_size([680., 620.]),
+        _ => viewport,
+    };
+    let result = eframe::run_native(
+        "Lunavo",
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(move |cc| {
+            fonts(&cc.egui_ctx);
+            if let Some(mut listener) = listener {
+                let window = cc.egui_ctx.clone();
+                tokio::spawn(async move {
+                    while listener.recv().await.is_some() {
+                        window.send_viewport_cmd(ViewportCommand::Visible(true));
+                        window.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        window.send_viewport_cmd(ViewportCommand::Focus);
+                        window.request_repaint();
+                    }
+                });
+            }
+            let mut app = App::new(services, smoke, cc);
+            if smoke {
+                app.page = match std::env::args().nth(2).as_deref() {
+                    Some("settings") => Page::Settings,
+                    Some("sound") => {
+                        app.tab = 1;
+                        Page::Settings
+                    }
+                    Some("window") => {
+                        app.tab = 2;
+                        Page::Settings
+                    }
+                    Some("censor") => {
+                        app.tab = 4;
+                        Page::Settings
+                    }
+                    Some("about") => {
+                        app.tab = 5;
+                        Page::Settings
+                    }
+                    Some("search") => Page::Search,
+                    Some("mini") => Page::Mini,
+                    Some("likes") => Page::Likes,
+                    Some("playing" | "stress") => Page::Playing,
+                    Some("lyrics" | "lyrics-light" | "loading" | "missing") => Page::Lyrics,
+                    Some("card") => Page::Mini,
+                    Some("dock") => {
+                        app.dock = Some(Page::Queue);
+                        Page::Wave
+                    }
+                    _ => Page::Wave,
+                };
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"));
+    drop(_guard);
+    rt.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+#[derive(Clone, Copy, PartialEq, Debug, Eq, Hash, Default)]
+enum Page {
+    #[default]
+    Wave,
+    Likes,
+    Search,
+    Detail,
+    Playlist(PlaylistKey),
+    Queue,
+    Lyrics,
+    Settings,
+    Playing,
+    Mini,
+}
+#[derive(Default)]
+struct Listing {
+    title: String,
+    subtitle: String,
+    cover: String,
+    items: SearchResults,
+}
+#[derive(Default)]
+struct Catalog {
+    search_at: Option<std::time::Instant>,
+    queue_filter: Option<String>,
+    filter: Option<String>,
+    query: String,
+    kind: SearchKind,
+    results: Arc<Listing>,
+    detail: Arc<Listing>,
+    pending: Option<(bool, mpsc::Receiver<Result<Listing, String>>)>,
+    error: String,
+    playlist_dialog: Option<playlists::PlaylistDialog>,
+}
+struct App {
+    library_events: tokio::sync::broadcast::Receiver<ym_services::LibraryEvent>,
+    likes: Option<Arc<Vec<TrackItem>>>,
+    playlist: Option<(PlaylistKey, Arc<Vec<TrackItem>>)>,
+    toast: Option<(std::time::Instant, String)>,
+    #[cfg(any(windows, target_os = "macos"))]
+    desktop: desktop::Desktop,
+    s: Services,
+    smoke: bool,
+    frames: u32,
+    page: Page,
+    history: Vec<(Page, Option<Arc<Listing>>, Option<String>)>,
+    normal_pos: Option<Pos2>,
+    maximized: bool,
+    mini_origin: Option<window::Origin>,
+    window_transition: Option<window::Transition>,
+    pinned: bool,
+    dock: Option<Page>,
+    wide: bool,
+    p: Palette,
+    art: Art,
+    cover_size: u32,
+    dirty: bool,
+    drawer: bool,
+    recent: recent::Recent,
+    updates: updates::Updates,
+    catalog: Catalog,
+    requests: tokio::sync::broadcast::Receiver<ym_services::AppRequest>,
+    normal_size: Vec2,
+    token: String,
+    tab: usize,
+    motion: Motion,
+}
+impl App {
+    fn new(s: Services, smoke: bool, cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = cc;
+        let normal_size = vec2(s.settings.get_int(K::WindowWidth).clamp(480, 3840) as f32,
+            s.settings.get_int(K::WindowHeight).clamp(400, 2160) as f32);
+        let x = s.settings.get_int(K::WindowX);
+        let y = s.settings.get_int(K::WindowY);
+        let normal_pos = (x != ym_platform::settings::WINDOW_POS_UNSET && y != ym_platform::settings::WINDOW_POS_UNSET)
+            .then(|| pos2(x as f32, y as f32));
+        let maximized = s.settings.get_bool(K::WindowMaximized);
+        Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            desktop: desktop::Desktop::new(smoke, cc, s.player.clone()),
+            library_events: s.library.subscribe(),
+            likes: None,
+            playlist: None,
+            toast: None,
+            requests: s.app_requests(),
+            dock: None,
+            s,
+            smoke,
+            frames: 0,
+            page: Page::Wave,
+            history: vec![],
+            normal_pos,
+            maximized,
+            mini_origin: None,
+            window_transition: None,
+            pinned: true,
+            wide: false,
+            p: Palette::default(),
+            art: Art::default(),
+            cover_size: 400,
+            dirty: true,
+            drawer: false,
+            recent: Default::default(),
+            updates: Default::default(),
+            catalog: Catalog::default(),
+            normal_size,
+            token: String::new(),
+            tab: 0,
+            motion: Motion::default(),
+        }
+    }
+    fn request_cover(&mut self, side: u32) {
+        if self.cover_size != side {
+            self.cover_size = side;
+            self.s.player.set_cover_size(side);
+        }
+    }
+    fn quit(&self, ctx: &Context) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.desktop.quit();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        #[cfg(any(windows, target_os = "macos"))]
+        let _ = ctx;
+    }
+    fn back(&mut self) {
+        let (page, detail, filter) = self.history.pop().unwrap_or((Page::Wave, None, None));
+        if let Some(detail) = detail {
+            self.catalog.pending = None;
+            self.catalog.error.clear();
+            self.catalog.detail = detail;
+        }
+        if matches!(self.page, Page::Detail | Page::Search) && page != self.page {
+            self.catalog.pending = None;
+            self.catalog.error.clear();
+            self.catalog.search_at = None;
+        }
+        self.page = page;
+        self.catalog.filter = filter;
+        self.drawer = false;
+    }
+    fn go(&mut self, page: Page) {
+        if self.wide
+            && matches!(page, Page::Queue | Page::Lyrics)
+            && !matches!(self.page, Page::Queue | Page::Lyrics | Page::Mini)
+        {
+            self.dock = if self.dock == Some(page) {
+                None
+            } else {
+                Some(page)
+            };
+            return;
+        }
+        if self.page != page || page == Page::Detail {
+            if self.page != page && matches!(self.page, Page::Detail | Page::Search) {
+                self.catalog.pending = None;
+                self.catalog.error.clear();
+                self.catalog.search_at = None;
+            }
+            if self.history.len() >= 32 {
+                self.history.remove(0);
+            }
+            let detail = (self.page == Page::Detail && !self.catalog.detail.title.is_empty())
+                .then(|| self.catalog.detail.clone());
+            self.history
+                .push((self.page, detail, self.catalog.filter.take()));
+            self.page = page;
+            self.catalog.filter = None;
+            self.drawer = false;
+        }
+    }
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let s = self.s.clone();
+        let short = ui.available_width() < 100.;
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            if icon(ui, "menu_open", "Свернуть меню") {
+                if ui.ctx().screen_rect().width() < 880. {
+                    self.drawer = !self.drawer
+                } else {
+                    s.settings.set(K::SidebarCollapsed, V::Bool(!short));
+                }
+            }
+            if !short {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(33.), Sense::hover());
+                let texture = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<TextureHandle>(Id::new("lunavo-mark")));
+                let texture = texture.unwrap_or_else(|| {
+                    let t = ui.ctx().load_texture(
+                        "lunavo",
+                        ColorImage::from_rgba_unmultiplied([128, 128], &moon_icon().rgba),
+                        TextureOptions::LINEAR,
+                    );
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("lunavo-mark"), t.clone()));
+                    t
+                });
+                Image::new(&texture).paint_at(ui, r);
+                ui.heading(RichText::new("Lunavo").size(23.));
+            }
+        });
+        ui.add_space(10.);
+        for (page, name, label) in [
+            (Page::Wave, "graphic_eq", "Моя волна"),
+            (Page::Likes, "favorite", "Мне нравится"),
+            (Page::Search, "search", "Поиск"),
+        ] {
+            if nav_row(ui, self.p, name, label, self.page == page, short, false).select.clicked() {
+                self.go(page)
+            }
+        }
+        ui.add_space(10.);
+        if !short {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Плейлисты").size(14.).strong().color(self.p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon(ui, "add", "Создать плейлист") {
+                        self.open_create_playlist(None);
+                    }
+                });
+            });
+            ScrollArea::vertical()
+                .max_height((ui.available_height() - 82.).max(0.))
+                .show(ui, |ui| {
+                    let lists = s.library.playlists();
+                    if s.library.playlists_loading() {
+                        ui.horizontal(|ui| { ui.spinner(); ui.weak("Загрузка…"); });
+                    } else if lists.is_empty() {
+                        ui.weak(if s.auth.account().is_none() { "Войдите в аккаунт" } else { "Нет плейлистов" });
+                    }
+                    for list in lists {
+                        let k = PlaylistKey { uid: list.uid, kind: list.kind };
+                        let label = if list.title.is_empty() { "Плейлист" } else { &list.title };
+                        let row = nav_row(ui, self.p, "queue_music", label, self.page == Page::Playlist(k),
+                            false, s.library.can_edit_playlist(k));
+                        if row.delete.is_some_and(|r| r.clicked()) {
+                            self.open_delete_playlist(k);
+                        } else if row.select.clicked() {
+                            self.show_playlist(k);
+                        }
+                    }
+                });
+        }
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            let auth = s.auth.snapshot();
+            let name = auth
+                .account
+                .map(|a| a.display_name)
+                .unwrap_or_else(|| "Войти в Яндекс".into());
+            if short {
+                if icon(ui, "settings", "Настройки") {
+                    self.tab = 0;
+                    self.go(Page::Settings)
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [ui.available_width() - 42., 44.],
+                            Button::new(name).truncate(),
+                        )
+                        .clicked()
+                    {
+                        self.tab = 3;
+                        self.go(Page::Settings)
+                    }
+                    if icon(ui, "settings", "Настройки") {
+                        self.tab = 0;
+                        self.go(Page::Settings)
+                    }
+                });
+            }
+        });
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        if !self.smoke {
+            if self.wide {
+                self.s
+                    .settings
+                    .set(K::RightPanelOpen, V::Bool(self.dock.is_some()));
+                if let Some(panel) = self.dock {
+                    self.s.settings.set(
+                        K::RightPanelTab,
+                        V::Str(
+                            if panel == Page::Lyrics {
+                                "lyrics"
+                            } else {
+                                "queue"
+                            }
+                            .into(),
+                        ),
+                    );
+                }
+            }
+            if let Some(pos) = self.normal_pos {
+                self.s
+                    .settings
+                    .set(K::WindowX, V::Int(pos.x.round() as i64));
+                self.s
+                    .settings
+                    .set(K::WindowY, V::Int(pos.y.round() as i64));
+            }
+            self.s
+                .settings
+                .set(K::WindowMaximized, V::Bool(self.maximized));
+            self.s
+                .settings
+                .set(K::WindowWidth, V::Int(self.normal_size.x.round() as i64));
+            self.s
+                .settings
+                .set(K::WindowHeight, V::Int(self.normal_size.y.round() as i64));
+        }
+        self.s.shutdown()
+    }
+}
+fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+        let wheel = raw.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    ..
+                }
+            )
+        });
+        if wheel {
+            let time = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+            let fast = self.motion.wheel_at > 0. && time - self.motion.wheel_at < 0.09;
+            self.motion.wheel_at = time;
+            let step = self.s.settings.get_int(K::WheelStep).clamp(60, 480) as f32;
+            ctx.options_mut(|o| o.line_scroll_speed = if fast { step * 2. } else { step });
+        }
+    }
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        self.p.panel.to_normalized_gamma_f32()
+    }
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.frames = self.frames.saturating_add(1);
+        if !self.smoke {
+            self.updates.poll(ctx);
+            if self.updates.install(ctx) { self.quit(ctx); }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.desktop.update(ctx, &self.s);
+        if self.smoke && std::env::args().nth(2).as_deref() == Some("tray-exit") {
+            if self.frames == 3 {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        } else if self.smoke {
+            if self.frames == 4 {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            ctx.input(|i| {
+                for event in &i.events {
+                    if let Event::Screenshot { image, .. } = event {
+                        let bytes: Vec<_> =
+                            image.pixels.iter().flat_map(|x| x.to_array()).collect();
+                        if let Some(img) = image::RgbaImage::from_raw(
+                            image.width() as u32,
+                            image.height() as u32,
+                            bytes,
+                        ) {
+                            let _ = image::DynamicImage::ImageRgba8(img)
+                                .thumbnail(960, 640)
+                                .save(".tools/preview.png");
+                        }
+                    }
+                }
+            });
+            if self.frames >= 8 {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+        while let Ok(req) = self.requests.try_recv() {
+            ctx.send_viewport_cmd(match req {
+                ym_services::AppRequest::RaiseWindow => ViewportCommand::Focus,
+                ym_services::AppRequest::Quit => {
+                    self.quit(ctx);
+                    continue;
+                }
+            })
+        }
+        let mut now = self.s.player.snapshot();
+        if !self.smoke {
+            self.recent.observe(self.s.auth.snapshot().account.map(|a| a.uid), &now);
+        }
+        if self.smoke
+            && matches!(
+                std::env::args().nth(2).as_deref(),
+                Some(
+                    "card"
+                        | "dock"
+                        | "playing"
+                        | "mini"
+                        | "stress"
+                        | "lyrics"
+                        | "lyrics-light"
+                        | "loading"
+                        | "missing"
+                )
+            )
+        {
+            let items: Vec<_> = [
+                "Ночной трамвай",
+                "Огни у реки",
+                "Первая электричка",
+                "Улицы после дождя",
+                "По дороге к маяку",
+                "Дальняя станция",
+                "Северный ветер",
+                "Линия горизонта",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| TrackItem {
+                title: if i == 0 && std::env::args().nth(2).as_deref() == Some("stress") {
+                    "Очень длинное название для проверки узкого окна и переноса текста".into()
+                } else {
+                    title.to_string()
+                },
+                artists: "Тестовый исполнитель".into(),
+                explicit: i == 0,
+                album_id: "test".into(),
+                album: "Вечерний маршрут".into(),
+                track_id: format!("test-{i}"),
+                duration_ms: 212000,
+                available: true,
+                ..Default::default()
+            })
+            .collect();
+            now.track = items.first().cloned();
+            now.queue = Arc::new(items);
+            now.current_index = 0;
+            now.playing = true;
+            now.position_ms = 87000;
+            now.duration_ms = 212000;
+            if std::env::args().nth(2).as_deref() == Some("dock") {
+                now.codec = "S3".into();
+            }
+        }
+        let levels = self.page == Page::Playing && self.s.settings.get_bool(K::CoverPulse);
+        if levels != now.levels_wanted {
+            self.s.player.set_levels_wanted(levels)
+        }
+        let system = ctx.input(|i| i.raw.system_theme);
+        let calm = self.s.settings.get_bool(K::CalmWhenInactive) && !ctx.input(|i| i.focused);
+        if !calm {
+            self.motion.phase += ctx.input(|i| i.stable_dt.min(0.10));
+        }
+        let previous_art = self.art.backdrop();
+        let source = now.track.as_ref().map(|t| t.cover.as_str()).unwrap_or_default();
+        let changed = self.art.update(ctx, &now.cover_file, source);
+        if changed || self.dirty || self.motion.system != system {
+            if self.frames > 1 && !calm {
+                self.motion.begin(self.p, now.direction, previous_art);
+            }
+            self.motion.system = system;
+            self.p = Palette::apply(ctx, &self.s.settings, self.art.seed);
+            self.dirty = false;
+        }
+        self.motion.release_finished_art();
+        ctx.request_repaint_after(Duration::from_millis(
+            if (now.playing && !calm) || self.smoke {
+                33
+            } else {
+                200
+            },
+        ));
+        let size = ctx.screen_rect().size();
+        self.advance_window_transition(ctx);
+        if self.page != Page::Mini
+            && self.window_transition.is_none()
+            && size.y >= 400.
+            && !ctx.input(|i| {
+                i.viewport().fullscreen.unwrap_or(false) || i.viewport().minimized.unwrap_or(false)
+            })
+        {
+            self.maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if !self.maximized {
+                self.normal_size = size;
+                self.normal_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+            }
+        }
+        if self.catalog.playlist_dialog.is_none() { self.shortcuts(ctx); }
+        self.poll();
+        use ym_services::LibraryEvent;
+        loop {
+            match self.library_events.try_recv() {
+                Ok(LibraryEvent::Notice(text)) => {
+                    self.toast = Some((std::time::Instant::now(), text))
+                }
+                Ok(LibraryEvent::Liked(_)) => self.likes = None,
+                Ok(LibraryEvent::PlaylistDeleted(key)) => {
+                    self.history.retain(|(p, _, _)| *p != Page::Playlist(key));
+                    if self.playlist.as_ref().is_some_and(|(k, _)| *k == key) { self.playlist = None; }
+                    if self.page == Page::Playlist(key) { self.back(); }
+                }
+                Ok(LibraryEvent::PlaylistTracks { key, .. })
+                    if self.playlist.as_ref().is_some_and(|(k, _)| *k == key) =>
+                {
+                    self.playlist = None
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.likes = None;
+                    self.playlist = None
+                }
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        if let Some((at, text)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(3) {
+                Area::new(Id::new("notice"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_BOTTOM, vec2(0., if ctx.screen_rect().height() < 380. { -12. } else { -106. }))
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(self.p.accent)
+                            .corner_radius(18)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_max_width((ctx.screen_rect().width() - 48.).clamp(120., 420.));
+                                ui.colored_label(self.p.on, text);
+                            });
+                    });
+            } else {
+                self.toast = None
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.window_chrome(ctx);
+        if self.page == Page::Mini || size.y < 380. {
+            CentralPanel::default().show(ctx, |ui| self.mini(ui, &now));
+            return;
+        }
+        if self.page != Page::Playing { self.request_cover(400); }
+        self.wide = size.x >= 1100.;
+        if self.frames == 1
+            && !self.smoke
+            && self.wide
+            && self.s.settings.get_bool(K::RightPanelOpen)
+        {
+            self.dock = Some(if self.s.settings.get_str(K::RightPanelTab) == "lyrics" {
+                Page::Lyrics
+            } else {
+                Page::Queue
+            });
+        }
+        if !self.wide {
+            if let Some(page) = self.dock.take() {
+                self.go(page)
+            }
+        }
+        let narrow = size.x < 600.;
+        if narrow {
+            TopBottomPanel::bottom("mobile-nav")
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        let w = ((ui.available_width() - 20.) / 6.).max(40.);
+                        for (page, name, label) in [
+                            (Page::Wave, "graphic_eq", "Моя волна"),
+                            (Page::Likes, "favorite", "Мне нравится"),
+                            (Page::Search, "search", "Поиск"),
+                            (Page::Queue, "queue_music", "Очередь"),
+                            (Page::Lyrics, "lyrics", "Текст"),
+                            (Page::Settings, "settings", "Настройки"),
+                        ] {
+                            let active = self.page == page;
+                            if ui
+                                .add_sized(
+                                    [w, 43.],
+                                    Button::new(symbol(name, 22.).color(if active {
+                                        self.p.on
+                                    } else {
+                                        self.p.ink
+                                    }))
+                                    .corner_radius(22)
+                                    .fill(if active {
+                                        self.p.accent
+                                    } else {
+                                        self.p.panel
+                                    }),
+                                )
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                self.go(page)
+                            }
+                        }
+                    });
+                });
+        } else if self.page != Page::Playing {
+            let short = if size.x < 880. {
+                !self.drawer
+            } else {
+                self.s.settings.get_bool(K::SidebarCollapsed)
+            };
+            SidePanel::left("nav")
+                .exact_width(if short { 70. } else { 232. })
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(self.p.panel).inner_margin(12))
+                .show(ctx, |ui| self.sidebar(ui));
+        }
+        TopBottomPanel::bottom("transport")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(self.p.bg).inner_margin(12))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(self.p.high)
+                    .corner_radius(PILL_RADIUS)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.transport(ui, &now)
+                    });
+            });
+        if let Some(page) = self.dock {
+            SidePanel::right("listen")
+                .exact_width((size.x * 0.32).clamp(360., 540.))
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(self.p.panel)
+                        .inner_margin(16)
+                        .corner_radius(CARD_RADIUS),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(page == Page::Queue, "Очередь")
+                            .clicked()
+                        {
+                            self.dock = Some(Page::Queue)
+                        }
+                        if ui.selectable_label(page == Page::Lyrics, "Текст").clicked() {
+                            self.dock = Some(Page::Lyrics)
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, "close", "Закрыть панель") {
+                                self.dock = None;
+                            }
+                        });
+                    });
+                    ui.add_space(16.);
+                    if page == Page::Lyrics {
+                        self.lyrics(ui, &now, true)
+                    } else if now.queue.is_empty() {
+                        ui.weak("Включите трек, чтобы увидеть очередь.");
+                    } else {
+                        let filter = self.catalog.filter.take();
+                        self.catalog.filter = self.catalog.queue_filter.take();
+                        ui.push_id("queue-pane", |ui| {
+                            self.track_list(ui, &now.queue, &now, Page::Queue)
+                        });
+                        self.catalog.queue_filter = self.catalog.filter.take();
+                        self.catalog.filter = filter;
+                    }
+                });
+        }
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(self.p.bg)
+                    .corner_radius(28)
+                    .inner_margin(if narrow { 12 } else { 22 }),
+            )
+            .show(ctx, |ui| {
+                if self.page == Page::Playing
+                    || (self.page != Page::Lyrics
+                        && self.s.settings.get_bool(K::AmbientBackground)
+                        && (self.art.seed.is_some() || self.page == Page::Wave))
+                {
+                    let rect = ui.max_rect().expand(if narrow { 12. } else { 22. });
+                    self.art
+                        .paint_background(ui, rect, self.p, &self.s.settings, &self.motion);
+                    mask_corners(ui, rect, 28., self.p.panel);
+                }
+                if !now.error_text.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &now.error_text);
+                }
+                match self.page {
+                    Page::Wave => self.wave(ui, &now),
+                    Page::Settings => self.settings(ui),
+                    Page::Playing => self.playing(ui, &now),
+                    Page::Lyrics => self.lyrics(ui, &now, false),
+                    _ => self.browser(ui, &now),
+                }
+            });
+        self.playlist_dialogs(ctx);
+    }
+}

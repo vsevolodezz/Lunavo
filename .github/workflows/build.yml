@@ -1,0 +1,75 @@
+name: Lunavo Windows x64
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      LUNAVO_YM_CLIENT_ID:
+        required: true
+      LUNAVO_YM_CLIENT_SECRET:
+        required: true
+      LUNAVO_YM_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_CLIENT:
+        required: true
+      LUNAVO_YM_SIGN_KEY:
+        required: true
+      LUNAVO_YM_LYRICS_SIGN_KEY:
+        required: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify installer paths
+        run: python -m unittest discover -s packaging/windows -p 'test_*.py'
+      - name: Prepare Windows tooling
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows SDK missing' }
+          $env:PATH = "$($rc.DirectoryName);$env:PATH"
+          $rc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $compiler = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (!(Test-Path $compiler)) { choco install nsis -y --no-progress }
+          if (!(Test-Path $compiler)) { $compiler = (Get-Command makensis.exe -ErrorAction Stop).Source }
+          "LUNAVO_NSIS=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build Windows client
+        shell: pwsh
+        env:
+          LUNAVO_YM_CLIENT_ID: ${{ github.event_name == 'pull_request' && 'fixture1' || secrets.LUNAVO_YM_CLIENT_ID }}
+          LUNAVO_YM_CLIENT_SECRET: ${{ github.event_name == 'pull_request' && 'fixture2' || secrets.LUNAVO_YM_CLIENT_SECRET }}
+          LUNAVO_YM_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture3' || secrets.LUNAVO_YM_CLIENT }}
+          LUNAVO_YM_SIGN_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture4' || secrets.LUNAVO_YM_SIGN_CLIENT }}
+          LUNAVO_YM_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture5' || secrets.LUNAVO_YM_SIGN_KEY }}
+          LUNAVO_YM_LYRICS_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture6' || secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+        run: |
+          ./build_windows.ps1 -Setup -Compiler $env:LUNAVO_NSIS
+          $installers = @(Get-ChildItem target -File -Filter 'Lunavo-*-x64-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected one versioned NSIS installer' }
+          $portable = @(Get-ChildItem target -File -Filter 'Lunavo-Windows-*-x64-portable.zip')
+          if ($portable.Count -ne 1) { throw 'Expected one portable archive' }
+          New-Item -ItemType Directory -Force target/dist | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination target/dist/Lunavo-Setup.exe
+          Copy-Item -LiteralPath $portable[0].FullName -Destination target/dist/Lunavo-Portable.zip
+      - name: Test Rust workspace
+        shell: pwsh
+        run: |
+          $env:YAMUSIC_LIBMPV = "$pwd\target\release\libmpv-2.dll"
+          cargo test --locked --workspace
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: lunavo-windows
+          path: |
+            target/dist/Lunavo-Portable.zip
+            target/dist/Lunavo-Setup.exe
+          if-no-files-found: error

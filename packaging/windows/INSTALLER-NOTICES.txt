@@ -1,0 +1,18 @@
+Lunavo Windows @VERSION@ x64 installer
+
+The installer contains Lunavo version @VERSION@, the exact pinned libmpv-2.dll,
+third-party licenses, notices and cumulative source patch.
+It installs for the current Windows user, does not require administrator
+rights, and does not change or remove personal app settings, cache or offline data.
+The installer and application are unsigned.
+
+Installer: NSIS 3.11-compatible.
+Source and license: https://nsis.sourceforge.io/
+Debian source: https://tracker.debian.org/pkg/nsis
+The installer build script and original NSIS copyright notice are included.
+Please see BUILD-AND-NOTICES.txt for exact libmpv sources and upstream build notes.
+
+Rebuild: place the original installer build script and icon in the same folder
+with a payload directory containing the files named by the script. Run
+makensis -DVERSION=@VERSION@ LunavoInstaller.nsi (Linux/macOS) or
+makensis /DVERSION=@VERSION@ LunavoInstaller.nsi (Windows), NSIS 3.11 compatible.
