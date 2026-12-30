@@ -14,13 +14,23 @@ TEMPLATE = Path(__file__).with_name("LunavoInstaller.nsi")
 FIXTURE = r"""
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 class Hidden : Form {
     string dir = AppDomain.CurrentDomain.BaseDirectory;
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr RemoveProp(IntPtr hwnd, string key);
     protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x10) {
+            if (RemoveProp(Handle,"Lunavo.QuitForUpdate") != IntPtr.Zero) {
+                File.WriteAllText(Path.Combine(dir,"orderly-exit"), "cooperative");
+                Application.ExitThread();
+            } else Hide(); // ordinary close must go to the tray
+            return;
+        }
         if (m.Msg == 0x11) { m.Result = new IntPtr(1); return; }
         if (m.Msg == 0x16 && m.WParam != IntPtr.Zero && (m.LParam.ToInt64() & 1) != 0) {
-            File.WriteAllText(Path.Combine(dir,"orderly-exit"), "");
+            File.WriteAllText(Path.Combine(dir,"orderly-exit"), "restart-manager");
             Application.ExitThread(); return;
         }
         base.WndProc(ref m);
@@ -87,7 +97,7 @@ class InstallerShutdown(unittest.TestCase):
                     self.assertTrue((path / "ready").is_file(), path)
                 subprocess.run([root / "probe.exe", "/S"], check=True, timeout=55)
                 self.assertEqual(procs[1].wait(timeout=3), 0)
-                self.assertTrue((installed / "orderly-exit").is_file())
+                self.assertEqual((installed / "orderly-exit").read_text(), "cooperative")
                 self.assertTrue((installed / "ready-to-write").is_file())
                 self.assertIsNone(procs[0].poll(), "unrelated portable copy was closed")
 
