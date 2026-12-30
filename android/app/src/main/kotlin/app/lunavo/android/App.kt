@@ -44,7 +44,9 @@ class App : Application(), SingletonImageLoader.Factory {
     internal val saynex by lazy { SaynexStore(this, scope) }
     val library by lazy { Library(scope, api, session, filesDir) }
     val downloads by lazy { Downloads(scope, settings, this, saynex) }
-    val player by lazy { PlayerConnection(this) }
+    val player: PlayerConnection by lazy {
+        PlayerConnection(this, { wave.cancelPendingPlayback(clearHistory = false) }, { wave.requestAfterTail(it) })
+    }
     val reporter by lazy { PlayReporter(scope, api, session, settings) }
     val wave by lazy { Wave(scope, api, session, settings, player) { tracker } }
     val catalog by lazy { Catalog(scope, api) }

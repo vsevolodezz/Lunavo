@@ -212,7 +212,7 @@ private fun ColumnScope.Main(
         val repeating = state.repeat != Player.REPEAT_MODE_OFF
         if (current) {
             val one = state.repeat == Player.REPEAT_MODE_ONE
-            // повтор переключается по кругу (выкл → все → один), поэтому лист остаётся открытым
+            // лист остаётся открытым при переключении повтора; у волны нет повтора всей очереди
             Item(if (one) "repeat_one" else "repeat", "Повторять", Place.First, chosen = repeating, note = if (one) "Один трек" else if (repeating) "Всю очередь" else "") {
                 app.player.cycleRepeat()
             }

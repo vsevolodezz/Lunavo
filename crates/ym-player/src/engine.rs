@@ -709,6 +709,7 @@ impl Actor {
                 }
             }
             Command::Pause => {
+                self.waiting_at_end = false;
                 if let Some(intent) = &mut self.resolving_play { *intent = false; }
                 self.finish_fade();
                 self.cmd.on(self.cur, |m| m.set_property_flag("pause", true));
@@ -817,7 +818,9 @@ impl Actor {
         items.retain(|t| !t.blocked());
         if items.is_empty() { return; }
         let row = row.min(items.len() - 1);
+        if context.kind == "wave" && !self.state.is_wave() { self.set_repeat(Repeat::Off); }
         self.state.context = context;
+        self.state.normalize_wave_repeat();
         self.state.feeder = feeder;
         self.snap.direction = 1;
         self.state.reset(items, row);
@@ -861,6 +864,9 @@ impl Actor {
             self.snap.direction = 1;
             self.emit(PlayerEvent::QueueChanged);
             self.start_current(false);
+        } else if self.state.is_wave() && self.state.feeder.is_some() {
+            self.waiting_at_end = true;
+            self.feed();
         }
     }
 
@@ -882,6 +888,7 @@ impl Actor {
     }
 
     fn set_repeat(&mut self, repeat: Repeat) {
+        let repeat = if self.state.is_wave() && repeat == Repeat::All { Repeat::Off } else { repeat };
         if repeat == self.state.repeat {
             return;
         }
@@ -1289,6 +1296,7 @@ impl Actor {
         self.update_playing();
         if self.resolving_play.is_some() { return; }
         self.waiting_at_end = reason == 0 && self.state.next_pos(false).is_none();
+        if self.waiting_at_end { self.feed(); }
         // Short tracks can finish before the gapless prefetch timer even fires.
         if reason == 0 && self.fade.is_none() && (self.crossfade_s > 0 || self.prefetched_for.is_none()) {
             if let Some(next) = self.state.next_pos(false)
@@ -1491,6 +1499,7 @@ impl Actor {
         self.state.feeder = None;
         self.state.shuffle = data.shuffle;
         self.state.repeat = Repeat::from_str(&data.repeat).unwrap_or_default();
+        self.state.normalize_wave_repeat();
         let Some(track) = self.state.current_track().cloned() else {
             return;
         };

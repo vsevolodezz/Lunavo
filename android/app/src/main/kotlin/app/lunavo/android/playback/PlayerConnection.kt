@@ -44,7 +44,11 @@ internal data class SwipeTarget(val track: Track, val forward: Boolean, val from
 
 /** Связь интерфейса с плеером в [PlaybackService]: состояние — потоком, команды — методами. */
 @OptIn(UnstableApi::class)
-class PlayerConnection(private val context: Context) {
+class PlayerConnection(
+    private val context: Context,
+    private val onNonWavePlay: () -> Unit = {},
+    private val onWaveTail: (Boolean) -> Unit = {},
+) {
     private val _state = MutableStateFlow(PlayerState())
     val state = _state.asStateFlow()
 
@@ -122,6 +126,8 @@ class PlayerConnection(private val context: Context) {
         val player = controller ?: run { if (visible) connect(); return }
         val from = playableRow(index, tracks.size) { tracks[it].available } ?: return
         val playable = tracks.filter { it.available }
+        if (!context.wave) onNonWavePlay()
+        player.repeatMode = safeRepeatMode(player.repeatMode, context.wave)
         player.shuffleModeEnabled = shuffle
         player.setMediaItems(playable.map { it.toMediaItem(context) }, from, 0L)
         player.prepare()
@@ -145,10 +151,17 @@ class PlayerConnection(private val context: Context) {
 
     fun togglePlay() {
         val player = controller ?: return
-        Util.handlePlayPauseButtonAction(player)
+        if (player.currentMediaItem?.playContext()?.wave == true &&
+            player.playbackState == Player.STATE_ENDED && !player.hasNextMediaItem() &&
+            player.repeatMode != Player.REPEAT_MODE_ONE) onWaveTail(true)
+        else Util.handlePlayPauseButtonAction(player)
     }
 
-    fun next() = controller?.seekToNextMediaItem()
+    fun next() {
+        val player = controller ?: return
+        if (player.currentMediaItem?.playContext()?.wave == true && !player.hasNextMediaItem()) onWaveTail(false)
+        else player.seekToNextMediaItem()
+    }
 
     /** В начале трека — к предыдущему, иначе — в начало текущего. */
     fun previous() = controller?.seekToPrevious()
@@ -188,14 +201,10 @@ class PlayerConnection(private val context: Context) {
         controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
     }
 
-    /** Повтор по кругу: выключен → всё → один трек. */
+    /** В волне повтор только выбранного трека; в обычных списках можно повторить очередь. */
     fun cycleRepeat() {
         controller?.let {
-            it.repeatMode = when (it.repeatMode) {
-                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-                else -> Player.REPEAT_MODE_OFF
-            }
+            it.repeatMode = nextRepeatMode(it.repeatMode, it.currentMediaItem?.playContext()?.wave == true)
         }
     }
 
@@ -216,7 +225,7 @@ class PlayerConnection(private val context: Context) {
             playing = !Util.shouldShowPlayButton(player),
             buffering = player.playbackState == Player.STATE_BUFFERING,
             durationMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: track?.durationMs ?: 0,
-            hasNext = player.hasNextMediaItem(),
+            hasNext = player.hasNextMediaItem() || item?.playContext()?.wave == true,
             hasPrevious = player.hasPreviousMediaItem(),
             shuffle = player.shuffleModeEnabled,
             repeat = player.repeatMode,

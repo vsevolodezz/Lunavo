@@ -1,7 +1,7 @@
 //! «Моя волна» (src/yamusic/wave.py): сессия rotor, настройки, обратная связь, станции по сиду.
 //! Поведение play/play_station/select/_start/_more/_renew/_take/_on_track_*/_on_like_feedback — как в Python;
 //! выбор настроек хранится в Settings.waveSeeds (сиды через запятую).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use ym_api::{RotorEvent, RotorFeedback, RotorSessionNew, YmClient};
 use ym_platform::{SettingKey, SettingValue, SettingsStore};
 use ym_player::{FeederId, PlayerEvent, PlayerHandle, TrackEnded, TrackStarted};
 
-use crate::auth::{AuthEvent, AuthService};
+use crate::auth::AuthService;
 use crate::library::{FeedbackKind, LibraryEvent, LibraryService};
 use crate::lock;
 
@@ -22,6 +22,8 @@ pub const WAVE_SEED: &str = "user:onyourwave";
 pub const WAVE_FROM: &str = "desktop_win-radio-user-onyourwave-default";
 /// сколько последних треков ('id:album') передавать в queue, чтобы волна их не повторяла
 pub const RECENT: usize = 60;
+/// Initial request plus at most two retries when the server sends no new tracks.
+const MAX_BATCH_ATTEMPTS: usize = 3;
 /// feeder волны в плеере
 pub const FEEDER: FeederId = FeederId(1);
 
@@ -207,20 +209,64 @@ struct Session {
     snap: WaveSnapshot,
     session_id: String,
     batch_id: String,
-    /// id:album полученных треков
+    /// id:album последних принятых, уникальных по track_id треков
     recent: Vec<String>,
+    owner: Option<i64>,
+    /// Per-track feedback must use the batch that actually supplied the recording.
+    feedback_by_track: HashMap<String, (String, String)>,
     fetching: bool,
     epoch: u64,
 }
 
 impl Session {
-    fn take(&mut self, sequence: &[SequenceItem]) -> Vec<TrackItem> {
-        let items: Vec<TrackItem> = sequence.iter().filter_map(|s| s.track.as_ref()).map(TrackItem::from_track).collect();
-        self.recent.extend(items.iter().map(TrackItem::full_id));
+    fn bind_owner(&mut self, owner: Option<i64>) {
+        if self.owner != owner {
+            self.owner = owner;
+            self.epoch += 1;
+            self.recent.clear();
+            self.feedback_by_track.clear();
+            self.session_id.clear();
+            self.batch_id.clear();
+            self.fetching = false;
+            self.snap.loading = false;
+        }
+    }
+
+    fn remember(&mut self, track: &TrackItem) {
+        if !track.track_id.is_empty() {
+            self.recent.retain(|id| id.split(':').next() != Some(track.track_id.as_str()));
+            self.recent.push(track.full_id());
+        }
+        self.trim_recent();
+    }
+
+    fn trim_recent(&mut self) {
         if self.recent.len() > RECENT {
             self.recent.drain(..self.recent.len() - RECENT);
         }
+        self.feedback_by_track.retain(|track, _| self.recent.iter().any(|id| id.split(':').next() == Some(track.as_str())));
+    }
+
+    fn take(&mut self, sequence: &[SequenceItem], excluded: &[TrackItem]) -> Vec<TrackItem> {
+        // Keep full IDs for Rotor, but the same recording on another album is still a repeat.
+        let mut seen: HashSet<String> = self.recent.iter()
+            .filter_map(|id| id.split(':').next().map(str::to_owned))
+            .chain(excluded.iter().map(|t| t.track_id.clone()))
+            .collect();
+        let items: Vec<TrackItem> = sequence.iter().filter_map(|s| s.track.as_ref())
+            .map(TrackItem::from_track)
+            .filter(|t| !t.track_id.is_empty() && !t.blocked() && seen.insert(t.track_id.clone()))
+            .collect();
+        self.recent.extend(items.iter().map(TrackItem::full_id));
+        self.trim_recent();
         items
+    }
+
+    fn remember_batch(&mut self, items: &[TrackItem]) {
+        for track in items {
+            self.feedback_by_track.insert(track.track_id.clone(), (self.session_id.clone(), self.batch_id.clone()));
+        }
+        self.trim_recent();
     }
 
     fn batch(&self) -> Option<String> {
@@ -273,12 +319,19 @@ impl WaveService {
         let weak = Arc::downgrade(&service);
         rt.spawn(async move {
             loop {
-                match auth_events.recv().await {
-                    Ok(AuthEvent::SignedIn(_)) => match weak.upgrade() {
-                        Some(me) => me.load_settings(),
-                        None => return,
-                    },
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                let event = auth_events.recv().await;
+                let Some(me) = weak.upgrade() else { return };
+                match event {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let owner = me.auth.account().map(|a| a.uid);
+                        me.update(|st| {
+                            let was_loading = st.snap.loading;
+                            st.bind_owner(owner);
+                            let events = if was_loading != st.snap.loading { vec![WaveEvent::StateChanged] } else { Vec::new() };
+                            ((), events)
+                        });
+                        if owner.is_some() { me.load_settings(); }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
@@ -319,11 +372,11 @@ impl WaveService {
 
     /// Большая кнопка: «Моя волна» или пауза/продолжение, если она уже играет (и это не станция).
     pub fn play(&self) {
-        let (active, station_empty) = {
+        let (active, station_empty, valid_session) = {
             let st = lock(&self.state);
-            (st.snap.active, st.snap.station.is_empty())
+            (st.snap.active, st.snap.station.is_empty(), self.owns_epoch(&st, st.epoch) && !st.session_id.is_empty())
         };
-        if active && station_empty {
+        if active && station_empty && valid_session && self.owns_feeder() {
             self.player.toggle_play();
         } else {
             self.set_station("", "");
@@ -372,46 +425,42 @@ impl WaveService {
     // --- сессия ----------------------------------------------------------
 
     fn start(&self, replace: bool) {
-        let Some(client) = self.auth.client() else {
+        let Some((client, account)) = self.auth.session() else {
             self.set_error("Войдите в аккаунт, чтобы слушать волну");
             return;
         };
         let Some(me) = self.me.upgrade() else { return };
-        let current = if replace { self.player.snapshot().track } else { None };
-        let (epoch, seeds) = self.update(|st| {
-            st.epoch += 1;
-            let mut events = Vec::new();
-            if !st.snap.loading {
-                st.snap.loading = true;
-                events.push(WaveEvent::StateChanged);
-            }
-            if !st.snap.error_text.is_empty() {
-                st.snap.error_text.clear();
-                events.push(WaveEvent::ErrorChanged);
-            }
-            ((st.epoch, session_seeds(&st.snap.station, &st.snap.selection)), events)
-        });
-        let body = RotorSessionNew {
-            seeds,
-            queue: current.map(|t| vec![t.full_id()]),
-            include_tracks_in_response: true,
+        let previous = self.player.snapshot();
+        let replace = replace && previous.feeder == Some(FEEDER) && {
+            let st = lock(&self.state);
+            st.owner == Some(account.uid) && !st.session_id.is_empty()
         };
+        let current = if replace { previous.track } else { None };
+        let epoch = self.update(|st| {
+            st.bind_owner(Some(account.uid));
+            st.epoch += 1;
+            st.fetching = false;
+            if let Some(track) = current.as_ref() { st.remember(track); }
+            st.snap.loading = true;
+            st.snap.error_text.clear();
+            (st.epoch, vec![WaveEvent::StateChanged, WaveEvent::ErrorChanged])
+        });
         self.rt.spawn(async move {
-            let result = client.rotor_session_new(&body).await;
+            let result = me.fetch_batch(&client, epoch, String::new(), String::new(), replace, false).await;
             let mut feedback = None;
             me.update(|st| {
-                if st.epoch != epoch {
-                    return ((), Vec::new());
-                }
+                if !me.owns_epoch(st, epoch) { return ((), Vec::new()); }
                 st.snap.loading = false;
                 let mut events = vec![WaveEvent::StateChanged];
+                if replace && !me.owns_feeder() || !replace && !Arc::ptr_eq(&previous.queue, &me.player.snapshot().queue) {
+                    return ((), events);
+                }
                 let error = match result {
-                    Ok(session) if session.sequence.as_ref().is_some_and(|s| !s.is_empty()) => {
-                        st.session_id = session.radio_session_id.clone().unwrap_or_default();
-                        st.batch_id = session.batch_id.clone().unwrap_or_default();
-                        st.fetching = false;
-                        let items = st.take(session.sequence.as_deref().unwrap_or_default());
-                        if replace && st.snap.active {
+                    Ok(Some((session_id, batch_id, items, _))) => {
+                        st.session_id = session_id;
+                        st.batch_id = batch_id;
+                        st.remember_batch(&items);
+                        if replace && me.owns_feeder() {
                             me.player.replace_upcoming(items, FEEDER);
                         } else {
                             me.player.play_items(items, 0, PlayContext::new("wave", WAVE_FROM), Some(FEEDER));
@@ -419,8 +468,8 @@ impl WaveService {
                         feedback = Some((st.session_id.clone(), st.batch()));
                         None
                     }
-                    Ok(_) => Some("Волна не прислала треков — попробуйте другие настройки".to_owned()),
-                    Err(e) => Some(format!("Не удалось запустить волну: {e}")),
+                    Ok(None) => None,
+                    Err(error) => Some(error),
                 };
                 if let Some(text) = error
                     && st.snap.error_text != text
@@ -437,85 +486,105 @@ impl WaveService {
         });
     }
 
+    /// Разные партии могут пересекаться, даже если API получил очередь недавних треков.
+    /// Возвращаем только новые треки; при пустом ответе пробуем ограниченное число раз.
+    async fn fetch_batch(
+        &self, client: &YmClient, epoch: u64,
+        mut session_id: String, mut batch_id: String,
+        keep_current: bool, append: bool,
+    ) -> Result<Option<(String, String, Vec<TrackItem>, bool)>, String> {
+        let mut created = false;
+        for attempt in 0..MAX_BATCH_ATTEMPTS {
+            let (seeds, queue) = {
+                let mut st = lock(&self.state);
+                if !self.owns_epoch(&st, epoch) || (keep_current || append) && !self.owns_feeder() { return Ok(None); }
+                if keep_current || append {
+                    if let Some(track) = self.player.snapshot().track.as_ref() { st.remember(track); }
+                }
+                (session_seeds(&st.snap.station, &st.snap.selection), st.recent.clone())
+            };
+            let response = if session_id.is_empty() {
+                created = true;
+                batch_id.clear();
+                client.rotor_session_new(&RotorSessionNew {
+                    seeds, queue: (!queue.is_empty()).then_some(queue), include_tracks_in_response: true,
+                }).await
+            } else {
+                client.rotor_session_tracks(&session_id, &queue).await
+            }.map_err(|e| format!("Не удалось загрузить волну: {e}"))?;
+            let mut st = lock(&self.state);
+            if !self.owns_epoch(&st, epoch) || (keep_current || append) && !self.owns_feeder() { return Ok(None); }
+            if response.unknown_session.unwrap_or(false) {
+                session_id.clear();
+                continue;
+            }
+            if let Some(id) = response.radio_session_id.filter(|id| !id.is_empty()) { session_id = id; }
+            if let Some(id) = response.batch_id.filter(|id| !id.is_empty()) { batch_id = id; }
+            let sequence = response.sequence.as_deref().unwrap_or_default();
+            if sequence.is_empty() || session_id.is_empty() {
+                session_id.clear();
+                continue;
+            }
+            let now = self.player.snapshot();
+            let excluded = if append {
+                &now.queue[(now.current_index.max(0) as usize).min(now.queue.len())..]
+            } else if keep_current {
+                now.track.as_slice()
+            } else { &[] };
+            let items = st.take(sequence, excluded);
+            if !items.is_empty() { return Ok(Some((session_id, batch_id, items, created))); }
+            // Try the same session once, then recreate it with the same exclusion history.
+            if attempt + 2 == MAX_BATCH_ATTEMPTS { session_id.clear(); }
+        }
+        Err("Волна не прислала новых треков — попробуйте другие настройки".into())
+    }
+
     /// Плееру не хватает треков впереди — следующая партия.
     fn more(&self) {
-        let Some(client) = self.auth.client() else { return };
+        let Some((client, account)) = self.auth.session() else { return };
         let Some(me) = self.me.upgrade() else { return };
-        let (epoch, session_id, queue) = {
+        let (epoch, session_id, batch_id) = {
             let mut st = lock(&self.state);
-            if st.fetching || st.session_id.is_empty() {
+            if st.owner != Some(account.uid) || st.fetching || st.snap.loading ||
+                st.session_id.is_empty() || !self.owns_feeder() {
                 return;
             }
             st.fetching = true;
-            (st.epoch, st.session_id.clone(), st.recent.clone())
+            (st.epoch, st.session_id.clone(), st.batch_id.clone())
         };
         self.rt.spawn(async move {
-            let result = client.rotor_session_tracks(&session_id, &queue).await;
-            let renew = {
-                let mut st = lock(&me.state);
-                if st.epoch != epoch {
-                    return;
-                }
+            let result = me.fetch_batch(&client, epoch, session_id, batch_id, true, true).await;
+            let mut feedback = None;
+            me.update(|st| {
+                if !me.owns_epoch(st, epoch) { return ((), Vec::new()); }
                 st.fetching = false;
-                match result {
-                    Ok(batch)
-                        if !batch.unknown_session.unwrap_or(false)
-                            && batch.sequence.as_ref().is_some_and(|s| !s.is_empty()) =>
-                    {
-                        if let Some(id) = batch.batch_id.filter(|b| !b.is_empty()) {
-                            st.batch_id = id;
-                        }
-                        if me.owns_feeder() {
-                            let items = st.take(batch.sequence.as_deref().unwrap_or_default());
-                            me.player.append_tracks(items, FEEDER);
-                        }
-                        false
+                if !me.owns_feeder() { return ((), Vec::new()); }
+                let error = match result {
+                    Ok(Some((session_id, batch_id, items, created))) => {
+                        st.session_id = session_id;
+                        st.batch_id = batch_id;
+                        st.remember_batch(&items);
+                        if created { feedback = Some((st.session_id.clone(), st.batch())); }
+                        me.player.append_tracks(items, FEEDER);
+                        String::new()
                     }
-                    // Сессия протухла (долгая пауза) — новая с теми же настройками, в конец очереди
-                    Ok(_) => {
-                        st.session_id.clear();
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!("волна: следующая партия не загрузилась: {e}");
-                        false
-                    }
-                }
-            };
-            if renew {
-                me.renew(client);
+                    Ok(None) => return ((), Vec::new()),
+                    Err(text) => text,
+                };
+                if st.snap.error_text != error {
+                    st.snap.error_text = error;
+                    ((), vec![WaveEvent::ErrorChanged])
+                } else { ((), Vec::new()) }
+            });
+            if let Some((session_id, batch_id)) = feedback {
+                let event = RotorEvent { kind: "radioStarted".into(), ..Self::event_now() };
+                me.send_feedback(&client, session_id, RotorFeedback { event, batch_id, from: Some(WAVE_FROM.into()) });
             }
         });
     }
 
-    fn renew(&self, client: YmClient) {
-        let Some(me) = self.me.upgrade() else { return };
-        let (epoch, body) = {
-            let st = lock(&self.state);
-            let body = RotorSessionNew {
-                seeds: session_seeds(&st.snap.station, &st.snap.selection),
-                queue: Some(st.recent.clone()),
-                include_tracks_in_response: true,
-            };
-            (st.epoch, body)
-        };
-        self.rt.spawn(async move {
-            match client.rotor_session_new(&body).await {
-                Ok(session) => {
-                    let mut st = lock(&me.state);
-                    if st.epoch != epoch {
-                        return;
-                    }
-                    st.session_id = session.radio_session_id.clone().unwrap_or_default();
-                    st.batch_id = session.batch_id.clone().unwrap_or_default();
-                    if me.owns_feeder() {
-                        let items = st.take(session.sequence.as_deref().unwrap_or_default());
-                        me.player.append_tracks(items, FEEDER);
-                    }
-                }
-                Err(e) => tracing::warn!("волна: новая сессия не создалась: {e}"),
-            }
-        });
+    fn owns_epoch(&self, st: &Session, epoch: u64) -> bool {
+        st.epoch == epoch && st.owner.is_some() && self.auth.account().map(|a| a.uid) == st.owner
     }
 
     fn owns_feeder(&self) -> bool {
@@ -528,21 +597,22 @@ impl WaveService {
         RotorEvent { timestamp: ym_api::client::utc_now_iso(), ..RotorEvent::default() }
     }
 
-    /// Сессия для обратной связи: клиент есть, сессия есть.
-    fn feedback_session(&self) -> Option<(YmClient, String, Option<String>, bool)> {
-        let client = self.auth.client()?;
+    /// Сессия и партия конкретного трека для обратной связи.
+    fn feedback_session(&self, track: &TrackItem) -> Option<(YmClient, String, Option<String>, bool)> {
+        let (client, account) = self.auth.session()?;
         let st = lock(&self.state);
-        if st.session_id.is_empty() {
+        if st.owner != Some(account.uid) || st.session_id.is_empty() {
             return None;
         }
-        Some((client, st.session_id.clone(), st.batch(), st.snap.active))
+        let (session, batch) = st.feedback_by_track.get(&track.track_id)?;
+        Some((client, session.clone(), Some(batch.clone()).filter(|b| !b.is_empty()), st.snap.active))
     }
 
     fn on_track_started(&self, event: &TrackStarted) {
         if event.context.kind != "wave" {
             return;
         }
-        let Some((client, session_id, batch_id, _)) = self.feedback_session() else { return };
+        let Some((client, session_id, batch_id, _)) = self.feedback_session(&event.track) else { return };
         let event = RotorEvent { kind: "trackStarted".into(), track_id: Some(event.track.full_id()), ..Self::event_now() };
         self.send_feedback(&client, session_id, RotorFeedback { event, batch_id, from: None });
     }
@@ -551,7 +621,7 @@ impl WaveService {
         if event.context.kind != "wave" {
             return;
         }
-        let Some((client, session_id, batch_id, _)) = self.feedback_session() else { return };
+        let Some((client, session_id, batch_id, _)) = self.feedback_session(&event.track) else { return };
         let kind = if event.natural { "trackFinished" } else { "skip" };
         let event = RotorEvent {
             kind: kind.into(),
@@ -564,7 +634,7 @@ impl WaveService {
 
     /// Лайк/дизлайк во время волны — подсказка рекомендациям (коллекцию меняет Library).
     fn on_like_feedback(&self, kind: FeedbackKind, track: &TrackItem) {
-        let Some((client, session_id, batch_id, active)) = self.feedback_session() else { return };
+        let Some((client, session_id, batch_id, active)) = self.feedback_session(track) else { return };
         if !active {
             return;
         }
@@ -624,6 +694,7 @@ impl WaveService {
                 // ответы старой сессии больше не нужны
                 st.epoch += 1;
                 st.fetching = false;
+                st.snap.loading = false;
             }
             ((), vec![WaveEvent::StateChanged])
         });
@@ -734,10 +805,74 @@ mod tests {
     #[test]
     fn recent_is_bounded() {
         let mut session = Session { recent: (0..RECENT).map(|i| i.to_string()).collect(), ..Session::default() };
-        session.take(&[]);
+        session.take(&[], &[]);
         assert_eq!(session.recent.len(), RECENT);
         assert!(session.batch().is_none());
         session.batch_id = "b".into();
         assert_eq!(session.batch().as_deref(), Some("b"));
     }
+    fn sequence(id: &str, album: &str) -> SequenceItem {
+        serde_json::from_value(json!({"track": {"id": id, "albums": [{"id": album}]}})).unwrap()
+    }
+
+    fn ids(items: &[TrackItem]) -> Vec<&str> {
+        items.iter().map(|t| t.track_id.as_str()).collect()
+    }
+
+    #[test]
+    fn duplicate_rotor_tracks_and_album_variants_are_not_queued() {
+        let mut session = Session::default();
+        let first = session.take(&[sequence("1", "10"), sequence("1", "11"), sequence("2", "20")], &[]);
+        assert_eq!(ids(&first), ["1", "2"]);
+        assert_eq!(session.recent, ["1:10", "2:20"]);
+        let next = session.take(&[sequence("2", "21"), sequence("1", "12"), sequence("3", "30"), sequence("3", "30")], &[]);
+        assert_eq!(ids(&next), ["3"]);
+        assert!(session.take(&[sequence("3", "31"), sequence("1", "10")], &[]).is_empty());
+        assert_eq!(session.recent, ["1:10", "2:20", "3:30"]);
+        let retried = session.take(&[sequence("3", "30"), sequence("4", "40")], &[]);
+        assert_eq!(ids(&retried), ["4"]);
+    }
+
+    #[test]
+    fn recent_is_a_sliding_window_and_retains_current_on_renewal() {
+        let mut session = Session::default();
+        for n in 0..(RECENT + 1) {
+            session.take(&[sequence(&n.to_string(), "a")], &[]);
+        }
+        assert_eq!(session.recent.len(), RECENT);
+        assert_eq!(session.recent[0], "1:a");
+        let current = TrackItem { track_id: "0".into(), album_id: "old".into(), ..Default::default() };
+        session.remember(&current);
+        assert_eq!(session.recent.last().unwrap(), "0:old");
+        let upcoming = TrackItem { track_id: "upcoming".into(), ..Default::default() };
+        assert!(session.take(&[sequence("0", "new"), sequence("upcoming", "new")], &[upcoming]).is_empty());
+        session.bind_owner(Some(123));
+        assert!(session.recent.is_empty());
+        session.take(&[sequence("0", "new")], &[]);
+        let epoch = session.epoch;
+        session.bind_owner(Some(123));
+        assert_eq!(session.epoch, epoch);
+        assert_eq!(session.recent, ["0:new"]);
+        session.bind_owner(Some(456));
+        assert!(session.recent.is_empty());
+        assert!(session.epoch > epoch);
+    }
+
+    #[test]
+    fn feedback_retains_the_original_batch_for_earlier_tracks() {
+        let mut session = Session { session_id: "s1".into(), batch_id: "b1".into(), ..Session::default() };
+        let first = session.take(&[sequence("1", "10")], &[]);
+        session.remember_batch(&first);
+        session.session_id = "s2".into();
+        session.batch_id = "b2".into();
+        let other = session.take(&[sequence("1", "11"), sequence("2", "20")], &[]);
+        session.remember_batch(&other);
+        assert_eq!(session.feedback_by_track["1"], ("s1".to_owned(), "b1".to_owned()));
+        assert_eq!(session.feedback_by_track["2"], ("s2".to_owned(), "b2".to_owned()));
+        for n in 3..(RECENT + 3) {
+            session.take(&[sequence(&n.to_string(), "a")], &[]);
+        }
+        assert!(!session.feedback_by_track.contains_key("1"));
+    }
+
 }

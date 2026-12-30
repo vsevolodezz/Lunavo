@@ -77,10 +77,15 @@ impl PlayerState {
         self.context.kind == "wave"
     }
 
+    /// Repeat-all is a finite-list mode, never a radio setting.
+    pub fn normalize_wave_repeat(&mut self) {
+        if self.is_wave() && self.repeat == Repeat::All { self.repeat = Repeat::Off; }
+    }
+
     /// previous(): после 3 с или в начале списка (без repeat all) — в начало трека, иначе предыдущий по кругу.
     pub fn previous(&self, position_ms: i64) -> Previous {
         let at_start = self.pos.is_none_or(|p| p == 0);
-        if position_ms > 3000 || at_start && self.repeat != Repeat::All || self.order.is_empty() {
+        if position_ms > 3000 || at_start && (self.is_wave() || self.repeat != Repeat::All) || self.order.is_empty() {
             return Previous::Restart;
         }
         let len = self.order.len();
@@ -333,4 +338,21 @@ mod tests {
         assert_eq!(empty.truncate_after_current(), None);
         assert_eq!(empty.ahead(), 0);
     }
+    #[test]
+    fn wave_does_not_inherit_playlist_repeat_all() {
+        let mut s = state(3, "wave");
+        s.repeat = Repeat::All;
+        assert_eq!(s.previous(0), Previous::Restart);
+        s.normalize_wave_repeat();
+        assert_eq!(s.repeat, Repeat::Off);
+        s.repeat = Repeat::One;
+        s.normalize_wave_repeat();
+        assert_eq!(s.repeat, Repeat::One);
+        assert_eq!(s.next_pos(false), Some(0));
+        s.context = PlayContext::new("playlist", "");
+        s.repeat = Repeat::All;
+        s.normalize_wave_repeat();
+        assert_eq!(s.repeat, Repeat::All);
+    }
+
 }

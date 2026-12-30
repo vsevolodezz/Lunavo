@@ -55,9 +55,18 @@ print("Packaged Lunavo executable located and initialized its bundled engine.")
 # DMG, not a Homebrew installation. The fixture generates local WAV tones.
 target = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()] + "-apple-darwin"
 env["YAMUSIC_LIBMPV"] = str((frameworks / "libmpv.2.dylib").resolve(strict=True))
+# Cargo recompiles the provider crate for this offline test; never supply production config.
+test_env = dict(env,
+    LUNAVO_YM_CLIENT_ID="fixture1",
+    LUNAVO_YM_CLIENT_SECRET="fixture2",
+    LUNAVO_YM_CLIENT="fixture3",
+    LUNAVO_YM_SIGN_CLIENT="fixture4",
+    LUNAVO_YM_SIGN_KEY="fixture5",
+    LUNAVO_YM_LYRICS_SIGN_KEY="fixture6",
+)
 subprocess.run(
     ["cargo", "+1.101.0", "test", "--offline", "--locked", "--release", "--target", target,
      "-p", "ym-player", "--test", "live_mpv", "--", "--exact", "equalizer_changes_signal_and_bypasses", "--nocapture"],
-    cwd=Path(__file__).resolve().parents[2], env=env, check=True, timeout=600,
+    cwd=Path(__file__).resolve().parents[2], env=test_env, check=True, timeout=600,
 )
 print("Mounted DMG: current EQ drag, sample-rate change and flat bypass passed with local tones.")

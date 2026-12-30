@@ -2,7 +2,9 @@ package app.lunavo.android.data
 
 import android.util.Log
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import app.lunavo.android.api.FALLBACK_WAVE_GROUPS
+import app.lunavo.android.api.RotorBatch
 import app.lunavo.android.api.Track
 import app.lunavo.android.api.WAVE_SEED
 import app.lunavo.android.api.WaveGroup
@@ -12,6 +14,7 @@ import app.lunavo.android.playback.PlaybackEvents
 import app.lunavo.android.playback.PlaybackTracker
 import app.lunavo.android.playback.PlayerConnection
 import app.lunavo.android.playback.playContext
+import app.lunavo.android.playback.queueIdentity
 import app.lunavo.android.playback.toMediaItem
 import app.lunavo.android.playback.toTrack
 import java.io.IOException
@@ -19,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -33,7 +37,7 @@ import kotlinx.coroutines.launch
 class Wave(
     private val scope: CoroutineScope,
     private val api: YandexApi,
-    session: Session,
+    private val session: Session,
     private val settings: Settings,
     private val player: PlayerConnection,
     /** Плеер в сервисе; null, пока сервис не запущен. */
@@ -57,7 +61,9 @@ class Wave(
 
     private var sessionId = ""
     private var batchId = ""
-    private val recent = ArrayList<String>()   // 'id:albumId' полученных треков
+    private val history = WaveHistory()
+    private var accountUid = session.account?.uid
+    private var advanceAtTail: Pair<String, Boolean>? = null
     private var fetching = false
     private var generation = 0                 // смена сессии отменяет ответы старой
     private var job: Job? = null
@@ -65,7 +71,11 @@ class Wave(
 
     init {
         scope.launch {
-            session.state.map { (it as? AuthState.SignedIn)?.account?.uid }.distinctUntilChanged().collect { uid ->
+            session.state.map { (it as? AuthState.SignedIn)?.account?.uid }.distinctUntilChanged().collectLatest { uid ->
+                if (accountUid != uid) {
+                    accountUid = uid
+                    cancelPendingPlayback()
+                }
                 if (uid != null) loadSettings()
             }
         }
@@ -114,7 +124,7 @@ class Wave(
     }
 
     /** A late radio response must not refill or start playback in a newly opened task. */
-    internal fun cancelPendingPlayback() {
+    internal fun cancelPendingPlayback(clearHistory: Boolean = true) {
         generation++
         job?.cancel(); job = null
         feedJob?.cancel(); feedJob = null
@@ -122,80 +132,123 @@ class Wave(
         _loading.value = false
         sessionId = ""
         batchId = ""
-        recent.clear()
+        advanceAtTail = null
+        if (clearHistory) history.clear()
     }
 
+    private fun queuedTracks(): List<Track> {
+        val engine = tracker()?.player ?: return emptyList()
+        val current = engine.currentMediaItem ?: return emptyList()
+        return if (current.playContext().wave) {
+            List(engine.mediaItemCount, engine::getMediaItemAt).map { it.toTrack() }
+        } else listOf(current.toTrack())
+    }
+
+    private fun active(gen: Int, uid: String): Boolean =
+        gen == generation && session.account?.uid == uid
+
+    /** Do not trust the server to exclude duplicates. Retry stale or duplicate-only
+     * replies with the same seeds and the live queue, without clearing that queue. */
+    private suspend fun uniqueBatch(gen: Int, uid: String, requestSeeds: List<String>, initialSession: String): RotorBatch? =
+        history.fetchUnique(initialSession, { active(gen, uid) }, ::queuedTracks) { sid, queue ->
+            if (sid.isEmpty()) api.rotorSessionNew(requestSeeds, queue) else api.rotorSessionTracks(sid, queue)
+        }
+
     private fun newSession(replace: Boolean) {
+        val uid = session.account?.uid ?: return
         val gen = ++generation
+        val requestSeeds = seeds()
         job?.cancel()
         feedJob?.cancel(); feedJob = null
+        advanceAtTail = null
         fetching = false
         job = scope.launch {
             _loading.value = true
             _error.value = ""
             try {
-                val engine = tracker()?.player
-                val current = engine?.currentMediaItem?.takeIf { replace }?.toTrack()
-                val batch = api.rotorSessionNew(seeds(), listOfNotNull(current?.fullId))
-                if (gen != generation) return@launch
-                if (batch.tracks.isEmpty()) {
-                    _error.value = "Волна не прислала треков — попробуйте другие настройки"
+                val batch = uniqueBatch(gen, uid, requestSeeds, "")
+                if (!active(gen, uid)) return@launch
+                if (batch == null) {
+                    _error.value = "Волна не прислала новых треков — попробуйте другие настройки"
                     return@launch
                 }
+                val engine = tracker()?.player
                 sessionId = batch.sessionId
                 batchId = batch.batchId
-                fetching = false
-                val tracks = take(batch.tracks)
+                history.remember(batch.tracks)
+                feedback("radioStarted", from = PlayContext.Wave.from)
+                _loading.value = false
                 if (replace && engine != null && engine.currentMediaItem?.playContext()?.wave == true) {
                     engine.removeMediaItems(engine.currentMediaItemIndex + 1, engine.mediaItemCount)
-                    engine.addMediaItems(tracks.map { it.toMediaItem(PlayContext.Wave) })
+                    engine.addMediaItems(batch.tracks.map { it.toMediaItem(PlayContext.Wave) })
+                    feed()
                 } else {
-                    player.play(tracks, 0, PlayContext.Wave)
+                    player.play(batch.tracks, 0, PlayContext.Wave)
                 }
-                feedback("radioStarted", from = PlayContext.Wave.from)
             } catch (e: IOException) {
-                if (gen == generation) _error.value = "Не удалось запустить волну: ${e.message}"
+                if (active(gen, uid)) _error.value = "Не удалось запустить волну: ${e.message}"
             } finally {
-                if (gen == generation) _loading.value = false
+                if (active(gen, uid)) _loading.value = false
             }
         }
+    }
+
+    /** At the end, request fresh recommendations rather than restart an exhausted queue. */
+    internal fun requestAfterTail(play: Boolean) {
+        val engine = tracker()?.player ?: return
+        val item = engine.currentMediaItem ?: return
+        if (!item.playContext().wave || engine.hasNextMediaItem()) return
+        val identity = item.queueIdentity()
+        advanceAtTail = identity to (play || advanceAtTail == (identity to true))
+        feed()
     }
 
     /** Впереди мало треков — дозапросить партию и добавить в конец очереди. */
     private fun feed() {
         val engine = tracker()?.player ?: return
         val item = engine.currentMediaItem ?: return
-        if (!item.playContext().wave || fetching || sessionId.isEmpty()) return
+        val uid = session.account?.uid ?: return
+        if (!item.playContext().wave || fetching || _loading.value || sessionId.isEmpty()) return
         if (engine.mediaItemCount - engine.currentMediaItemIndex - 1 >= MIN_AHEAD) return
         fetching = true
         val gen = generation
+        val requestSeeds = seeds()
         feedJob = scope.launch {
             try {
-                var batch = api.rotorSessionTracks(sessionId, recent.toList())
-                if (gen != generation) return@launch
-                if (batch.unknownSession || batch.tracks.isEmpty()) {
-                    // Сессия протухла (долгая пауза) — новая с теми же настройками, в конец очереди
-                    batch = api.rotorSessionNew(seeds(), recent.toList())
-                    if (gen != generation) return@launch
-                    sessionId = batch.sessionId
-                }
-                if (batch.batchId.isNotEmpty()) batchId = batch.batchId
+                val batch = uniqueBatch(gen, uid, requestSeeds, sessionId)
+                if (!active(gen, uid)) return@launch
                 val now = tracker()?.player ?: return@launch
-                if (now.currentMediaItem?.playContext()?.wave == true) {
-                    now.addMediaItems(take(batch.tracks).map { it.toMediaItem(PlayContext.Wave) })
+                val current = now.currentMediaItem ?: return@launch
+                if (!current.playContext().wave) return@launch
+                if (batch == null) {
+                    if (!now.hasNextMediaItem()) _error.value = "Волна пока не прислала новых треков"
+                    return@launch
+                }
+                val renewed = batch.sessionId != sessionId
+                sessionId = batch.sessionId
+                if (batch.batchId.isNotEmpty() || renewed) batchId = batch.batchId
+                history.remember(batch.tracks)
+                if (renewed) feedback("radioStarted", from = PlayContext.Wave.from)
+                val oldIndex = now.currentMediaItemIndex
+                val atTail = oldIndex == now.mediaItemCount - 1
+                val ended = now.playbackState == Player.STATE_ENDED && now.playWhenReady
+                val requested = advanceAtTail?.takeIf { it.first == current.queueIdentity() }
+                advanceAtTail = null
+                now.addMediaItems(batch.tracks.map { it.toMediaItem(PlayContext.Wave) })
+                _error.value = ""
+                if (atTail && (ended || requested != null) && now.currentMediaItemIndex == oldIndex) {
+                    now.seekTo(oldIndex + 1, 0L)
+                    if (requested?.second == true) now.play()
                 }
             } catch (e: IOException) {
                 Log.w(TAG, "волна: следующая партия не загрузилась: ${e.message}")
             } finally {
-                if (gen == generation) fetching = false
+                if (active(gen, uid)) {
+                    fetching = false
+                    advanceAtTail = null
+                }
             }
         }
-    }
-
-    private fun take(tracks: List<Track>): List<Track> {
-        recent += tracks.map { it.fullId }
-        while (recent.size > RECENT) recent.removeAt(0)
-        return tracks
     }
 
     // --- обратная связь -------------------------------------------------------------
@@ -209,6 +262,7 @@ class Wave(
     override fun trackEnded(item: MediaItem, playedSeconds: Double, endSeconds: Double, natural: Boolean) {
         if (!item.playContext().wave) return
         feedback(if (natural) "trackFinished" else "skip", item.toTrack().fullId, playedSeconds)
+        if (natural && tracker()?.player?.playbackState == Player.STATE_ENDED) feed()
     }
 
     /** Лайк/дизлайк во время волны — подсказка рекомендациям (коллекцию меняет Library). */
@@ -258,7 +312,6 @@ class Wave(
 
     private companion object {
         const val TAG = "Lunavo"
-        const val RECENT = 60     // сколько последних треков передавать в queue, чтобы волна их не повторяла
         const val MIN_AHEAD = 3
     }
 }

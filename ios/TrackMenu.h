@@ -11,6 +11,12 @@ static inline TrackRepeatMode trackRepeatMode(int storedMode,int legacyRepeat){
   return storedMode<0?(legacyRepeat?RepeatOne:RepeatOff):storedMode<=RepeatOne?(TrackRepeatMode)storedMode:RepeatOff;
 }
 static inline TrackRepeatMode cycleTrackRepeat(TrackRepeatMode mode){return (TrackRepeatMode)((mode+1)%3);}
+static inline TrackRepeatMode effectiveTrackRepeat(TrackRepeatMode mode,int wave){
+  return wave&&mode==RepeatAll?RepeatOff:mode;
+}
+static inline TrackRepeatMode cycleTrackRepeatForContext(TrackRepeatMode mode,int wave){
+  return wave?(mode==RepeatOne?RepeatOff:RepeatOne):cycleTrackRepeat(mode);
+}
 static inline int repeatAtEnd(TrackRepeatMode mode,int wave,unsigned long count){return mode==RepeatAll&&!wave&&count>0;}
 
 typedef struct {

@@ -1,5 +1,6 @@
 package app.lunavo.android.playback
 import org.junit.Assert.*
+import androidx.media3.common.Player
 import org.junit.Test
 
 class QueueSafetyTest {
@@ -38,5 +39,14 @@ class QueueSafetyTest {
         assertFalse(swipeActionMatches("occ-A", "occ-A", "occ-A", "occ-A")) // repeat-one preview
         assertTrue(swipeActionMatches("same-song-occ1", "same-song-occ2", "same-song-occ1", "same-song-occ2"))
         assertFalse(swipeActionMatches("", "occ-B", "", "occ-B"))
+    }
+    @Test fun radioNeverWrapsPlaylistRepeatAllAndExplicitRepeatOneStillWorks() {
+        assertEquals(Player.REPEAT_MODE_OFF,safeRepeatMode(Player.REPEAT_MODE_ALL,true))
+        assertEquals(Player.REPEAT_MODE_ALL,safeRepeatMode(Player.REPEAT_MODE_ALL,false))
+        assertEquals(Player.REPEAT_MODE_ONE,safeRepeatMode(Player.REPEAT_MODE_ONE,true))
+        assertEquals(Player.REPEAT_MODE_ONE,nextRepeatMode(Player.REPEAT_MODE_OFF,true))
+        assertEquals(Player.REPEAT_MODE_OFF,nextRepeatMode(Player.REPEAT_MODE_ONE,true))
+        assertEquals(Player.REPEAT_MODE_ALL,nextRepeatMode(Player.REPEAT_MODE_OFF,false))
+        assertEquals(Player.REPEAT_MODE_ONE,nextRepeatMode(Player.REPEAT_MODE_ALL,false))
     }
 }

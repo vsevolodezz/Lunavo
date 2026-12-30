@@ -80,6 +80,8 @@ class PlaybackService : MediaSessionService() {
                 if (!lifetime.active) return
                 if (events.contains(Player.EVENT_TIMELINE_CHANGED)) resolver.retain(List(player.mediaItemCount, player::getMediaItemAt))
                 val item = player.currentMediaItem
+                val repeat = safeRepeatMode(player.repeatMode, item?.playContext()?.wave == true)
+                if (repeat != player.repeatMode) player.repeatMode = repeat
                 val p = app.saynex.permission.value
                 app.saynex.publishSource(item?.let { current ->
                     val alternate = resolver.alternate(current)?.takeIf { app.saynex.entryStillValid(current.mediaId, it, resolver.generation(current)) }
