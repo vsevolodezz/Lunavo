@@ -8,11 +8,11 @@ static double sungEnd(double start, double next, unsigned long chars) {
     end = next - 0.05;
   return end <= start ? start + 0.5 : end;
 }
-static double blendWord(double now, double start, double end) {
+static inline double blendWord(double now, double start, double end) {
   return limitTime((now - start + 0.08) / 0.16, 0, 1) *
          (1 - limitTime((now - end) / 0.18, 0, 1));
 }
-static double lineTravel(double distance) {
+static inline double lineTravel(double distance) {
   return limitTime((distance < 0 ? -distance : distance) / 1150., 0.18, 0.28);
 }
 /* At least a 44pt target even for a short inactive line. */
