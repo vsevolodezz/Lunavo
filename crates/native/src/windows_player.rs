@@ -355,3 +355,28 @@ fn ultrawide_focus_caps_stage_by_height_and_keeps_side_margins_symmetric() {
         assert!((stage.left() - bounds.left() - (bounds.right() - stage.right())).abs() < 0.1);
     }
 }
+
+#[test]
+fn retina_focus_reserves_physical_art_and_keeps_actions_in_view() {
+    // Laptop, desktop 5K, 6K and a small Retina window; egui geometry is in points.
+    for (width_px, height_px) in [(3024., 1964.), (3456., 2234.), (5120., 2880.), (6016., 3384.), (960., 1040.)] {
+        let dpi = 2.;
+        let inner = Rect::from_min_size(pos2(24., 56.), vec2(width_px / dpi - 48., height_px / dpi - 88.));
+        let (stage, scale) = FocusLayout::stage(inner);
+        let mut body = stage;
+        body.min.y += 36. * scale.clamp(1., 1.55) + 12.;
+        for lyrics in [false, true] {
+            let layout = FocusLayout::within_stage(body, scale, lyrics);
+            let mut cells = vec![layout.cover, layout.meta, layout.transport];
+            cells.extend(layout.lyrics);
+            for (i, a) in cells.iter().enumerate() {
+                assert!(a.is_positive() && body.expand(0.1).contains_rect(*a));
+                assert!(cells[..i].iter().all(|b| !a.intersect(*b).is_positive()));
+            }
+            assert!((layout.cover.width() - layout.cover.height()).abs() < 0.01);
+            let target = cover_target(layout.cover.width(), dpi, 4096);
+            assert!(target as f32 >= layout.cover.width() * dpi);
+            assert!(cover_target(layout.cover.width(), dpi, 1024) <= 1024);
+        }
+    }
+}
