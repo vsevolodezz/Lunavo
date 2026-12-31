@@ -30,6 +30,36 @@ pub fn fonts(ctx: &Context) {
         fonts.font_data.insert("Lunavo UI".into(), FontData::from_owned(data).into());
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "Lunavo UI".into());
     }
+    // Metadata keeps its own weight without changing the type of the rest of the app.
+    // Installed system fonts only; no platform font is copied into the distribution.
+    let dock_regular = fonts.families[&FontFamily::Proportional].clone();
+    #[cfg(target_os = "macos")]
+    let dock_regular = {
+        let mut faces = dock_regular;
+        if let Ok(data) = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf") {
+            fonts.font_data.insert("Lunavo Dock Regular".into(), FontData::from_owned(data).into());
+            faces.insert(0, "Lunavo Dock Regular".into());
+        }
+        faces
+    };
+    let dock_title = dock_regular.clone();
+    #[cfg(any(windows, target_os = "macos"))]
+    let dock_title = {
+        let mut faces = dock_title;
+        #[cfg(windows)]
+        let face = std::env::var_os("WINDIR").and_then(|dir| {
+            std::fs::read(std::path::PathBuf::from(dir).join("Fonts").join("seguisb.ttf")).ok()
+        });
+        #[cfg(target_os = "macos")]
+        let face = std::fs::read("/System/Library/Fonts/Supplemental/Arial Bold.ttf").ok();
+        if let Some(data) = face {
+            fonts.font_data.insert("Lunavo Dock Title".into(), FontData::from_owned(data).into());
+            faces.insert(0, "Lunavo Dock Title".into());
+        }
+        faces
+    };
+    fonts.families.insert(FontFamily::Name("dock-regular".into()), dock_regular);
+    fonts.families.insert(FontFamily::Name("dock-title".into()), dock_title);
     fonts.font_data.insert(
         "Lunavo Symbols".into(),
         FontData::from_static(include_bytes!("../../../assets/style/LunavoSymbols.ttf")).into(),
@@ -38,6 +68,10 @@ pub fn fonts(ctx: &Context) {
     ctx.style_mut(|s| s.interaction.tooltip_delay = 0.2);
     ctx.set_fonts(fonts);
 }
+pub fn dock_font(size: f32, title: bool) -> FontId {
+    FontId::new(size, FontFamily::Name(if title { "dock-title" } else { "dock-regular" }.into()))
+}
+
 pub fn symbol(name: &str, size: f32) -> RichText {
     static ICONS: LazyLock<HashMap<String, u32>> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../assets/style/icons.json")).unwrap()
