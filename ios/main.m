@@ -594,6 +594,7 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   NSMutableSet *pendingThumbs;
   NSTimer *lyricsClock;
   NSMutableArray *lyricViews,*lyricJumpButtons;
+  LunavoLyricColors lyricColors;
   UIFont *lyricIdleFont,*lyricActiveFont;
   UIView *lyricCreditsPanel;
   double lyricRowsStart,lyricRowsEnd;
@@ -778,7 +779,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   // Only an explicitly requested offline Simulator run gets demo media.
   NSArray *args=NSProcessInfo.processInfo.arguments;
   if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
-      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]){
+      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]||
+      [args containsObject:@"-LunavoPreviewProfile"]){
     NSURL *file=[NSBundle.mainBundle URLForResource:@"LunavoPreviewSilence" withExtension:@"wav"];
     NSCAssert(file,@"Missing Simulator-only silent fixture");
     track=@{@"id":@"preview-01",@"title":@"После дождя",@"artists":@[@{@"name":@"Северный свет"}],@"durationMs":@228000};
@@ -810,7 +812,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 #ifdef LUNAVO_CI_OFFLINE
   NSArray *args=NSProcessInfo.processInfo.arguments;
   if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
-      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]){
+      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]||
+      [args containsObject:@"-LunavoPreviewProfile"]){
     [self open];
     // This offline-only path exercises the same production draw and panel
     // transitions, without inspecting the private native slider or its value.
@@ -822,7 +825,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&volume.hidden,@"Volume view left visible or replaced in lyrics");
     [self go:Now];
     NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&!volume.hidden,@"Volume view replaced on player return");
-    if(![args containsObject:@"-LunavoPreviewNow"]){UIButton *tab=[UIButton new];tab.tag=Lyrics;[self panel:tab];}
+    if([args containsObject:@"-LunavoPreviewProfile"]){[self go:Prefs];}
+    else if(![args containsObject:@"-LunavoPreviewNow"]){UIButton *tab=[UIButton new];tab.tag=Lyrics;[self panel:tab];}
     return;
   }
 #endif
@@ -891,6 +895,24 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (UIButton *)editorialIcon:(UIView *)parent rect:(CGRect)r name:(NSString *)name action:(SEL)action fill:(int)fill {
   UIButton *b=[self button:parent rect:r title:nil action:action fill:fill];
   [b setImage:editorialControlImage(name,r.size.height) forState:0];return b;
+}
+- (UISwitch *)profileToggle:(UIView *)parent width:(double)w y:(double)y rowHeight:(double)h
+                  trailing:(double)trailing on:(BOOL)on label:(NSString *)name action:(SEL)action {
+  UISwitch *sw=[UISwitch new];sw.on=on;sw.onTintColor=rgb(LunavoAccent);sw.accessibilityLabel=name;
+  [sw addTarget:self action:action forControlEvents:CHANGE];[parent addSubview:sw];
+  [sw sizeToFit];
+  CGSize measured=sw.bounds.size,intrinsic=sw.intrinsicContentSize;
+  if(intrinsic.width>measured.width)measured.width=intrinsic.width;
+  if(intrinsic.height>measured.height)measured.height=intrinsic.height;
+  ProfileToggleLayout g=profileToggleLayout(w,y,h,trailing,0,measured.width,measured.height);
+  sw.frame=R(g.x,g.y,g.w,g.h);
+#ifdef LUNAVO_CI_OFFLINE
+  // Check real UIKit intrinsic sizes for both states, without invoking actions.
+  sw.on=!on;CGSize alternate=sw.intrinsicContentSize;sw.on=on;
+  NSCAssert(sw.frame.size.width>=alternate.width&&sw.frame.size.height>=alternate.height&&
+      sw.frame.origin.x+sw.frame.size.width<=w-trailing+.01,@"Profile toggle does not fit its native state");
+#endif
+  return sw;
 }
 - (BOOL)hideNowStatus:(NSString *)s {
   return !s.length||[s isEqualToString:@"Яндекс Музыка"]||
@@ -1750,9 +1772,10 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       label(body,R(0,pos,w,26),@"Тема",16,LunavoInk);pos+=30;
       NSArray *modes=@[@"Системная",@"Светлая",@"Тёмная"];double themeCell=(w-12)/3;
       for(NSInteger j=0;j<3;j++){UIButton *b=[self button:body rect:R(j*(themeCell+6),pos,themeCell,44) title:modes[j] action:@selector(themeModeChoice:) fill:j==themeMode?LunavoAccent:LunavoPanel];b.tag=j;if(j==themeMode)b.accessibilityTraits|=UIAccessibilityTraitSelected;}
-      pos+=54;label(body,R(0,pos,w-62,44),@"Цвет из обложки",17,LunavoInk);
-      UISwitch *from=[UISwitch new];from.frame=R(w-54,pos+6,51,31);from.on=accentFromCover;from.onTintColor=rgb(LunavoAccent);from.accessibilityLabel=@"Цвет из обложки";
-      [from addTarget:self action:@selector(themeCoverChoice:) forControlEvents:CHANGE];[body addSubview:from];pos+=50;
+      pos+=54;
+      UISwitch *from=[self profileToggle:body width:w y:pos rowHeight:44 trailing:8 on:accentFromCover label:@"Цвет из обложки" action:@selector(themeCoverChoice:)];
+      UILabel *fromTitle=label(body,R(0,pos,from.frame.origin.x-12,44),@"Цвет из обложки",17,LunavoInk);fromTitle.numberOfLines=2;
+      pos+=50;
       label(body,R(0,pos,w,26),accentFromCover?@"Резервный цвет":@"Акцентный цвет",16,LunavoInk);pos+=30;
       const int seeds[]={0xffcc00,0xff6d00,0xe8175d,0x9c4dff,0x6750a4,0x00a3ff,0x00bfa5,0x1db954};
       double swatchCell=w/4;
@@ -1791,24 +1814,15 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       NSArray *toggleHints=@[@"Картинка остаётся неподвижной",@"Пульсация по уровню звука",@"Цвета обложки за приложением"];
       BOOL onValues[]={visualSpin,visualPulse,visualAtmosphere};
       for(NSInteger j=0;j<3;j++){
-        UILabel *title=label(body,R(0,pos,w-65,38),toggleTitles[j],15,LunavoInk);title.numberOfLines=2;
-        label(body,R(0,pos+38,w-65,24),toggleHints[j],11,LunavoMutedInk).numberOfLines=2;
-        UISwitch *sw=[UISwitch new];sw.frame=R(w-54,pos+14,51,31);sw.on=onValues[j];sw.onTintColor=rgb(LunavoAccent);
-        sw.tag=j;sw.accessibilityLabel=toggleTitles[j];
-        [sw addTarget:self action:@selector(visualToggle:) forControlEvents:CHANGE];[body addSubview:sw];
+        UISwitch *sw=[self profileToggle:body width:w y:pos rowHeight:62 trailing:8 on:onValues[j] label:toggleTitles[j] action:@selector(visualToggle:)];sw.tag=j;
+        double textWidth=sw.frame.origin.x-12;
+        UILabel *title=label(body,R(0,pos,textWidth,38),toggleTitles[j],15,LunavoInk);title.numberOfLines=2;
+        label(body,R(0,pos+38,textWidth,24),toggleHints[j],11,LunavoMutedInk).numberOfLines=2;
         pos+=68;
       }
       soundSettingsTop=pos;
-      label(body, R(0, pos, w - 58, 35), @"Без потерь при наличии", 16,
-            LunavoInk);
-      UISwitch *lossless = [UISwitch new];
-      lossless.frame = R(w - 54, pos, 51, 31);
-      lossless.on=losslessPreferred();
-      lossless.onTintColor = rgb(LunavoAccent);lossless.accessibilityLabel=@"Без потерь при наличии";
-      [lossless addTarget:self
-                    action:@selector(quality:)
-          forControlEvents:CHANGE];
-      [body addSubview:lossless];
+      UISwitch *lossless=[self profileToggle:body width:w y:pos rowHeight:44 trailing:8 on:losslessPreferred() label:@"Без потерь при наличии" action:@selector(quality:)];
+      label(body,R(0,pos,lossless.frame.origin.x-12,44),@"Без потерь при наличии",16,LunavoInk).numberOfLines=2;
       pos += 58;
       fadeLabel =
           label(body, R(0, pos, w, 28),
@@ -1821,13 +1835,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       [fade addTarget:self action:@selector(fade:) forControlEvents:CHANGE];
       [body addSubview:fade];
       pos += 50;
-      label(body, R(0, pos, w - 60, 36), @"Эквалайзер", 22, LunavoInk);
-      UISwitch *eq = [UISwitch new];
-      eq.frame = R(w - 54, pos, 51, 31);
-      eq.on = eqEnabled;
-      eq.onTintColor = rgb(LunavoAccent);eq.accessibilityLabel=@"Эквалайзер";
-      [eq addTarget:self action:@selector(enableEQ:) forControlEvents:CHANGE];
-      [body addSubview:eq];
+      UISwitch *eq=[self profileToggle:body width:w y:pos rowHeight:44 trailing:8 on:eqEnabled label:@"Эквалайзер" action:@selector(enableEQ:)];
+      UILabel *eqTitle=label(body,R(0,pos,eq.frame.origin.x-12,44),@"Эквалайзер",22,LunavoInk);eqTitle.adjustsFontSizeToFitWidth=1;eqTitle.minimumScaleFactor=.8;
       pos += 50;
       if (eqEnabled) {
         NSArray *presets = @[ @"Бас", @"Вокал", @"Рок", @"Электроника" ];
@@ -1870,12 +1879,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       }
       UIView *module=[UIView new];module.frame=R(0,pos,w,132);
       module.backgroundColor=rgb(LunavoPanel);rounded(module,22);[body addSubview:module];
-      label(module,R(14,8,w-88,40),@"F#ck Censor",22,LunavoInk);
-      s3EnabledSwitch=[UISwitch new];s3EnabledSwitch.frame=R(w-64,13,51,31);
-      s3EnabledSwitch.on=fckCensorEnabled();s3EnabledSwitch.onTintColor=rgb(LunavoAccent);
-      s3EnabledSwitch.accessibilityLabel=@"F#ck Censor";
-      [s3EnabledSwitch addTarget:self action:@selector(personal:) forControlEvents:CHANGE];
-      [module addSubview:s3EnabledSwitch];
+      s3EnabledSwitch=[self profileToggle:module width:w y:6 rowHeight:44 trailing:14 on:fckCensorEnabled() label:@"F#ck Censor" action:@selector(personal:)];
+      UILabel *moduleTitle=label(module,R(14,8,s3EnabledSwitch.frame.origin.x-26,40),@"F#ck Censor",22,LunavoInk);moduleTitle.adjustsFontSizeToFitWidth=1;moduleTitle.minimumScaleFactor=.8;
       label(module,R(14,48,w-28,22),@"Обновление списка: каждую минуту",13,LunavoMutedInk);
       s3Status=label(module,R(14,76,w-28,46),s3Message?: (s3EnabledSwitch.on?
           @"Ожидаем обновления списка":@"Выключено"),14,LunavoMutedInk);
@@ -2175,15 +2180,17 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     lyricIdleFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:20 weight:.05]];
     lyricActiveFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:28 weight:.55]];
     UIFont *plainFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:21 weight:.08]];
+    lyricColors=lunavoEditorialLyricColors(materialRoles[Surface],materialRoles[OnSurface],materialRoles[Primary],visualBackdrop==2?0:coverSeed,materialDark);
     lyricJumpButtons=[NSMutableArray new];lyricRowsStart=pos;
     for(NSUInteger i=0;i<lines.count;i++){
-      UILabel *line=label(body,R(lx,pos,lyricWidth,32),lines[i],20,times.count?LunavoMutedInk:LunavoInk);
+      UILabel *line=label(body,R(lx,pos,lyricWidth,32),lines[i],20,times.count?lyricColors.upcoming:LunavoInk);
       line.numberOfLines=0;line.font=times.count?lyricIdleFont:plainFont;
       double textH=[line sizeThatFits:(CGSize){lyricWidth,10000}].height+4;
       double rowH=times.count?lyricTapRowHeight(textH):textH+13;
       line.frame=R(lx,pos+(rowH-textH)/2,lyricWidth,textH);
+      [lyricViews addObject:line];
       if(times.count){
-        line.isAccessibilityElement=0;[lyricViews addObject:line];
+        line.isAccessibilityElement=0;
         UIButton *jump=[self button:body rect:R(0,pos,w,rowH) title:nil action:@selector(jumpToLine:) fill:0];
         jump.tag=i;jump.accessibilityLabel=F(@"%@ · %@",clockText([times[i] doubleValue]),lines[i]);
         [lyricJumpButtons addObject:jump];
@@ -2215,7 +2222,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       // edge into the live backdrop instead of abruptly chopping a line.
       lyricEdgeMask=[CAGradientLayer new];lyricEdgeMask.startPoint=(CGPoint){.5,0};lyricEdgeMask.endPoint=(CGPoint){.5,1};
       lyricEdgeMask.colors=@[(__bridge id)visualColor(0,1).CGColor,(__bridge id)visualColor(0,1).CGColor,(__bridge id)visualColor(0,0).CGColor];
-      body.layer.mask=lyricEdgeMask;[self updateLyricEdgeMask];
+      [self updateLyricEdgeMask];
       pos+=12; // trailing breathing room keeps the last line above the fade.
     }
   }
@@ -4405,10 +4412,23 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if(page!=Lyrics||!lyricEdgeMask||!body)return;
   CGRect viewport=body.bounds;
   if(viewport.size.height<=0)return;
+  double bottom=viewport.origin.y+viewport.size.height;
+  NSInteger lo=0,hi=lyricViews.count;
+  while(lo<hi){
+    NSInteger mid=lo+(hi-lo)/2;UILabel *line=lyricViews[mid];
+    if(line.frame.origin.y+line.frame.size.height<=bottom)lo=mid+1;else hi=mid;
+  }
+  double fade=0;
+  if(lo<(NSInteger)lyricViews.count&&(!times.count||lo!=activeLine)){
+    UILabel *line=lyricViews[lo];
+    fade=lyricPartialFadeLength(line.frame.origin.y,line.frame.size.height,bottom,viewport.size.height);
+  }
   [CATransaction begin];[CATransaction setDisableActions:1];
-  if(lyricEdgeMask.frame.size.height!=viewport.size.height)
-    lyricEdgeMask.locations=@[@0.0,@(1-lyricFadeFraction(viewport.size.height)),@1.0];
-  lyricEdgeMask.frame=viewport;
+  if(fade>0){
+    lyricEdgeMask.locations=@[@0.0,@(1-fade/viewport.size.height),@1.0];
+    lyricEdgeMask.frame=viewport;
+    if(body.layer.mask!=lyricEdgeMask)body.layer.mask=lyricEdgeMask;
+  }else if(body.layer.mask==lyricEdgeMask)body.layer.mask=nil;
   [CATransaction commit];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scroll {
@@ -4470,7 +4490,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       double until = at + (end - start) * (len + 1.5) / total;
       double glow = blendWord(t, at, until);
       double lit = limitTime((t - at + 0.08) / 0.16, 0, 1);
-      int ink=lunavoLyricInk(materialRoles[OnSurface],materialRoles[Primary],lit*.3,glow);
+      int ink=lunavoMixRgb(lyricColors.active,lyricColors.word,.22*lit+.78*glow);
       UIColor *color=visualColor(ink,1);
       [styled addAttribute:NSForegroundColorAttributeName
                      value:color
@@ -4520,19 +4540,25 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     UILabel *before=activeLine>=0?lyricViews[activeLine]:nil;
     UILabel *after=current>=0?lyricViews[current]:nil;
     if(before){
-      before.attributedText=nil;before.font=lyricIdleFont;before.textColor=rgb(LunavoMutedInk);before.text=lines[activeLine];
+      before.attributedText=nil;before.font=lyricIdleFont;before.textColor=rgb(activeLine<current?lyricColors.past:lyricColors.upcoming);before.text=lines[activeLine];
       CGRect rect=before.frame;rect.size.height=[before sizeThatFits:(CGSize){rect.size.width,10000}].height+4;before.frame=rect;
       UIButton *jump=lyricJumpButtons[activeLine];jump.accessibilityTraits&=~UIAccessibilityTraitSelected;
     }
     if(after){
-      after.font=lyricActiveFont;after.textColor=rgb(LunavoInk);after.text=lines[current];
+      after.font=lyricActiveFont;after.textColor=rgb(lyricColors.active);after.text=lines[current];
       CGRect rect=after.frame;rect.size.height=[after sizeThatFits:(CGSize){rect.size.width,10000}].height+4;after.frame=rect;
       UIButton *jump=lyricJumpButtons[current];jump.accessibilityTraits|=UIAccessibilityTraitSelected;
+    }
+    // A seek can cross several lines; update only the rows whose past/future status changed.
+    for(NSInteger j=0;j<(NSInteger)lyricViews.count;j++){
+      if(j==current||j==activeLine||(j<current)==(j<activeLine))continue;
+      UILabel *line=lyricViews[j];line.textColor=rgb(j<current?lyricColors.past:lyricColors.upcoming);
     }
     activeLine=current;
     [self layoutLyricRowsKeepingAnchor:body.dragging||body.decelerating||clock<followAt];
     lyricFocusBar.hidden=after==nil;
     if(after)lyricFocusBar.frame=R(4,after.frame.origin.y+4,3,after.frame.size.height-8);
+    [self updateLyricEdgeMask];
   }
   [self paintWords:current time:t];
   if (body.dragging || body.decelerating) {

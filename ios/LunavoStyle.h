@@ -30,3 +30,51 @@ static inline int lunavoContrastInk(int rgb){
   double l=.2126*lunavoLinearChannel((rgb>>16)&255)+.7152*lunavoLinearChannel((rgb>>8)&255)+.0722*lunavoLinearChannel(rgb&255);
   return l>=.179128784747792?0:0xffffff;
 }
+
+/* Timed text is a reading surface: current line has the strongest ink, the
+ * next line stays readable and completed lines recede. Bound the very
+ * brightest/darkest possible editorial cover pixel using the backdrop's
+ * blend weights so a bright cover cannot erase the hierarchy. */
+static inline int lunavoMixRgb(int a,int b,double t){
+  if(t<0)t=0;if(t>1)t=1;int color=0;
+  for(int shift=16;shift>=0;shift-=8){
+    int x=(a>>shift)&255,y=(b>>shift)&255;color|=((int)(x+(y-x)*t+.5))<<shift;
+  }
+  return color;
+}
+static inline double lunavoLuminance(int color){
+  return .2126*lunavoLinearChannel((color>>16)&255)+.7152*lunavoLinearChannel((color>>8)&255)+.0722*lunavoLinearChannel(color&255);
+}
+static inline double lunavoTextContrast(int a,int b){
+  double x=lunavoLuminance(a),y=lunavoLuminance(b);
+  return x>y?(x+.05)/(y+.05):(y+.05)/(x+.05);
+}
+static inline int lunavoEditorialBackgroundBound(int surface,int seed,int dark){
+  int extreme=dark?0xffffff:0;
+  int tinted=seed?lunavoMixRgb(extreme,seed,.45):extreme;
+  return lunavoMixRgb(surface,tinted,dark?.24:.18);
+}
+static inline int lunavoReadingTone(int surface,int full,int background,double target){
+  if(lunavoTextContrast(full,background)<target)return full;
+  double lo=0,hi=1;int color=full;
+  for(int j=0;j<12;j++){
+    double mid=(lo+hi)*.5;int candidate=lunavoMixRgb(surface,full,mid);
+    if(lunavoTextContrast(candidate,background)>=target){hi=mid;color=candidate;}else lo=mid;
+  }
+  return color;
+}
+typedef struct {int past,upcoming,active,word;} LunavoLyricColors;
+static inline LunavoLyricColors lunavoEditorialLyricColors(int surface,int ink,int accent,int seed,int dark){
+  int background=lunavoEditorialBackgroundBound(surface,seed,dark);
+  int active=lunavoTextContrast(ink,background)>=7?ink:(dark?0xffffff:0);
+  double ratio=lunavoTextContrast(active,background);
+  double pastTarget=ratio*.49,upcomingTarget=ratio*.69;
+  if(pastTarget<4.52)pastTarget=4.52;
+  if(upcomingTarget<5.55)upcomingTarget=5.55;
+  int past=lunavoReadingTone(surface,active,background,pastTarget);
+  int upcoming=lunavoReadingTone(surface,active,background,upcomingTarget);
+  int word=lunavoMixRgb(active,accent,.24);
+  if(lunavoTextContrast(word,background)<7)word=lunavoMixRgb(active,accent,.12);
+  if(lunavoTextContrast(word,background)<7)word=active;
+  return (LunavoLyricColors){past,upcoming,active,word};
+}

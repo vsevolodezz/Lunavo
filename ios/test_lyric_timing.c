@@ -21,5 +21,9 @@ int main(void) {
       lyricScrollTarget(1170,44,500,1200)!=700||
       lyricScrollTarget(100,44,560,380)!=0)return 7;
   if(lyricFadeFraction(480)!=.05||lyricFadeFraction(50)!=.22||lyricFadeFraction(1600)!=.02)return 8;
+  if(lyricPartialFadeLength(430,30,480,480)!=0||
+      lyricPartialFadeLength(470,32,480,480)!=10||
+      lyricPartialFadeLength(440,70,480,480)!=24||
+      lyricPartialFadeLength(480,44,480,480)!=0)return 9;
   return 0;
 }

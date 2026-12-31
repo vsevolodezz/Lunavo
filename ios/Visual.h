@@ -46,6 +46,13 @@ static NowLayout nowLayout(double w,double h,double titleH,double artistH){
 static inline double nowFooterExtra(double safeHeight){
   double extra=(safeHeight-620)*.32;return extra<0?0:extra>34?34:extra;
 }
+/* Use UIKit's measured on/off switch size, never a hard-coded old 51pt track. */
+typedef struct {double x,y,w,h,labelW;} ProfileToggleLayout;
+static inline ProfileToggleLayout profileToggleLayout(double w,double rowY,double rowH,double right,double labelX,double measuredW,double measuredH){
+  double x=w-right-measuredW,y=rowY+(rowH-measuredH)*.5;
+  double labelW=x-labelX-12;if(labelW<0)labelW=0;
+  return (ProfileToggleLayout){x,y,measuredW,measuredH,labelW};
+}
 static double clampScrollOffset(double y,double content,double viewport){
   double limit=content-viewport;
   if(!(y>0)||!(limit>0))return 0;

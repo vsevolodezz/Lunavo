@@ -31,6 +31,29 @@ int main(void){
   assert(trackRepeatMode(99,1)==RepeatOff&&trackRepeatMode(RepeatAll,0)==RepeatAll);
   assert(cycleTrackRepeat(RepeatOff)==RepeatAll&&cycleTrackRepeat(RepeatAll)==RepeatOne&&cycleTrackRepeat(RepeatOne)==RepeatOff);
   assert(repeatAtEnd(RepeatAll,0,3)&&!repeatAtEnd(RepeatAll,1,3)&&!repeatAtEnd(RepeatAll,0,0)&&!repeatAtEnd(RepeatOff,0,3));
+  // Every profile row uses UIKit-measured switch size (both older and newer OS tracks).
+  for(int w=284;w<=404;w++)for(int measuredW=44;measuredW<=76;measuredW++)for(int on=0;on<=1;on++){
+    int measuredH=on?33:31;
+    for(int h=44;h<=62;h+=18){
+      ProfileToggleLayout toggle=profileToggleLayout(w,10,h,8,0,measuredW,measuredH);
+      assert(toggle.x+toggle.w==w-8&&toggle.y>=10&&toggle.y+toggle.h<=10+h);
+      assert(toggle.w==measuredW&&toggle.h==measuredH&&toggle.labelW+12==toggle.x&&toggle.labelW>=180);
+      ProfileToggleLayout module=profileToggleLayout(w,6,44,14,14,measuredW,measuredH);
+      assert(module.x+module.w==w-14&&module.labelW+26==module.x&&module.y>=6&&module.y+module.h<=50);
+    }
+  }
+  // Active, upcoming, completed lyrics remain high-contrast and distinguishable
+  // in both themes even with the most demanding cover/accent combinations.
+  const int surfaces[]={0x16111b,0x211c1c,0x16171b,0xfef7ff,0xfffbf5,0xf5fafb};
+  const int inks[]={0xe9dfee,0xeee0e0,0xe3e2e8,0x201a24,0x231e14,0x192024};
+  const int colors[]={0x9c4dff,0xffcc00,0x0000ff,0xffffff,0x121212,0x00bfa5,0};
+  for(int i=0;i<6;i++)for(unsigned j=0;j<sizeof(colors)/sizeof(colors[0]);j++)for(unsigned k=0;k<sizeof(colors)/sizeof(colors[0]);k++){
+    int dark=i<3,background=lunavoEditorialBackgroundBound(surfaces[i],colors[j],dark);
+    LunavoLyricColors c=lunavoEditorialLyricColors(surfaces[i],inks[i],colors[k],colors[j],dark);
+    double p=lunavoTextContrast(c.past,background),u=lunavoTextContrast(c.upcoming,background),a=lunavoTextContrast(c.active,background);
+    assert(p>=4.5&&u>=p*1.14&&a>=u*1.13&&a>=7);
+    for(int step=0;step<=20;step++)assert(lunavoTextContrast(lunavoMixRgb(c.active,c.word,step/20.),background)>=6.95);
+  }
   // Native system slider is always visible with a full-width 44pt row.
   for(int w=284;w<=404;w++){
     SystemVolumeLayout l=systemVolumeLayout(w);

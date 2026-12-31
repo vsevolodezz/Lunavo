@@ -27,3 +27,10 @@ static inline double lyricScrollTarget(double y,double lineH,double viewport,dou
 static inline double lyricFadeFraction(double viewport){
   return viewport>0?limitTime(24./viewport,.02,.22):.22;
 }
+/* Never fade a complete row. Only the visible portion of a clipped row near
+ * the lower boundary receives the edge fade; active-line handling is in UI. */
+static inline double lyricPartialFadeLength(double y,double lineH,double bottom,double viewport){
+  if(!(y<bottom&&y+lineH>bottom&&viewport>0))return 0;
+  double length=lyricFadeFraction(viewport)*viewport;
+  return bottom-y<length?bottom-y:length;
+}

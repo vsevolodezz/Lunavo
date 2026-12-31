@@ -299,6 +299,8 @@ extern NSUInteger CGImageGetWidth(CGImageRef),CGImageGetHeight(CGImageRef);
 @property(readonly) UIView *superview;
 @property CGRect frame;
 @property(readonly) CGRect bounds;
+@property(readonly) CGSize intrinsicContentSize;
+- (void)sizeToFit;
 @property(readonly) UIEdgeInsets safeAreaInsets;
 @property(readonly) CALayer *layer;
 @property(readonly) NSArray *subviews;

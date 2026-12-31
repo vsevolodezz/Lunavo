@@ -48,7 +48,7 @@ else:
     run("ld.lld","-flavor","darwin","-arch","arm64","-platform_version","ios","15.0","17.0","-no_adhoc_codesign","-o",out/"Lunavo",out/"main.o",*libs)
 info = dict(CFBundleExecutable="Lunavo",CFBundleName="Lunavo",CFBundleDisplayName="Lunavo",
     CFBundleIdentifier="com.vsevolodezz.lunavo",CFBundlePackageType="APPL",
-    CFBundleShortVersionString="0.5.0",CFBundleVersion="61",CFBundleInfoDictionaryVersion="6.0",
+    CFBundleShortVersionString="0.5.0",CFBundleVersion="62",CFBundleInfoDictionaryVersion="6.0",
     UIBackgroundModes=["audio"],UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
         UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[
@@ -107,6 +107,7 @@ with zipfile.ZipFile(ipa) as archive:
     assert not {b"hidden",b"tracking",b"on",b"dragging",b"decelerating"}&selectors
     assert {b"preferredContentSizeCategory",b"defaultMetrics",b"scaledFontForFont:",b"seekChanged:",b"setIsAccessibilityElement:",b"objectForInfoDictionaryKey:",b"checkForUpdate",b"pauseUpdateCheck",b"setShowsVolumeSlider:",b"setVolumeThumbImage:forState:",b"alertControllerWithTitle:message:preferredStyle:",b"actionWithTitle:style:handler:"}<=selectors
     assert b"setOutputVolume:" not in selectors and b"volume:" not in selectors
+    assert b"LunavoPreviewProfile" not in binary and b"LunavoPreviewLyrics" not in binary and b"LunavoPreviewNow" not in binary
     assert {b"removeObserver:name:object:",b"timeControlStatus",b"userInfo",b"isMainThread",b"audioInterrupted:",b"audioRouteChanged:",b"audioServicesReset:"}<=selectors
     assert b"removeObserver:" not in selectors
     assert {b"snapshotViewAfterScreenUpdates:",b"invokeMethod:withArguments:",b"toUInt32",b"toArray",b"evaluateScript:",b"setScrollEnabled:",b"setAccessibilityElementsHidden:",b"timerWithTimeInterval:repeats:block:",b"addTimer:forMode:",b"setContents:",b"insertSubview:aboveSubview:",b"initWithTarget:action:",b"setMaximumNumberOfTouches:",b"translationInView:",b"velocityInView:",b"gestureRecognizerShouldBegin:",b"setCancelsTouchesInView:",b"setDelaysTouchesEnded:",b"addGestureRecognizer:",b"initWithName:target:selector:",b"setAccessibilityCustomActions:"}<=selectors
