@@ -129,11 +129,12 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
                     if (lyrics.lines.isNotEmpty()) SyncedLyrics(lyrics, app.player, playing, attempt, playerState.index)
                     else {
                         val plainLines = remember(lyrics) { lyrics.plainText.lines() }
+                        val ink = rememberLyricsVisuals().active
                         LazyColumn(Modifier.fillMaxSize().lyricsEdge(), contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp)) {
                             itemsIndexed(plainLines) { _, line ->
                                 Text(line, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 7.dp),
                                     style = MaterialTheme.typography.bodyLarge.copy(fontSize = 20.sp, lineHeight = 27.sp),
-                                    color = MaterialTheme.colorScheme.onSurface)
+                                    color = ink)
                             }
                             lyrics.credit?.let { credit -> item { LyricsCredits(credit) } }
                             if (lyrics.source == "Kugou") item { LyricsLink("Kugou · Better Lyrics", "https://docs.betterlyrics.org/docs/providers") }
@@ -153,6 +154,7 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
 @Composable
 private fun SyncedLyrics(lyrics: Lyrics, player: PlayerConnection, playing: Boolean, expectedAttempt: String, expectedIndex: Int) {
     val lines = lyrics.lines
+    val ink = rememberLyricsVisuals()
     val listState = rememberLazyListState()
 
     // Позиция — раз в кадр, пока играет: её читают только заливаемые строки и расчёт номера строки.
@@ -206,6 +208,8 @@ private fun SyncedLyrics(lyrics: Lyrics, player: PlayerConnection, playing: Bool
                 Line(
                     line = line,
                     filling = index == active,
+                    past = index < active,
+                    ink = ink,
                     position = { position },
                     onClick = { player.seekTo((line.start * 1000).toLong(), expectedAttempt, expectedIndex) },
                     modifier = Modifier,
@@ -246,9 +250,8 @@ private fun Modifier.lyricsEdge(): Modifier = graphicsLayer { compositingStrateg
     }
 
 @Composable
-private fun Line(line: LyricLine, filling: Boolean, position: () -> Float, onClick: () -> Unit, modifier: Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val color = colors.onSurface
+private fun Line(line: LyricLine, filling: Boolean, past: Boolean, ink: LyricsVisuals, position: () -> Float, onClick: () -> Unit, modifier: Modifier) {
+    val color = ink.sung
     val text = remember(line) { line.words.joinToString("") { it.text } }
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
     Text(
@@ -260,7 +263,7 @@ private fun Line(line: LyricLine, filling: Boolean, position: () -> Float, onCli
             .semantics { selected = filling }
             .padding(vertical = 6.dp)
             .drawBehind {
-                if (filling) drawRoundRect(colors.primary, Offset(1.dp.toPx(), 2.dp.toPx()),
+                if (filling) drawRoundRect(ink.bar, Offset(1.dp.toPx(), 2.dp.toPx()),
                     Size(3.dp.toPx(), (size.height - 4.dp.toPx()).coerceAtLeast(0f)), CornerRadius(1.5.dp.toPx()))
             }
             .padding(start = 13.dp, end = 3.dp)
@@ -332,8 +335,7 @@ private fun Line(line: LyricLine, filling: Boolean, position: () -> Float, onCli
             },
         style = if (filling) MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 28.sp, lineHeight = 33.sp)
             else MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal, fontSize = 20.sp, lineHeight = 27.sp),
-        // у заливаемой строки приглушение неспетого — в самом цвете, поверх рисуется яркий слой
-        color = if (filling) colors.primary.copy(alpha = .92f) else colors.onSurfaceVariant,
+        color = if (filling) ink.active else if (past) ink.past else ink.upcoming,
         onTextLayout = { layout = it },
     )
 }

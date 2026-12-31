@@ -336,9 +336,10 @@ fun NowPlaying(
         val drift by settings.nowPlayingDrift.flow.collectAsStateWithLifecycle()
         // Фон: размытая обложка + вуаль цвета темы
         CoverBackdrop(mode, blur, drift, running = open && state.playing, modifier = Modifier.fillMaxSize())
+        val veil = if (tab == "lyrics") rememberLyricsVisuals().veil else if (theme.dark) .78f else .72f
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
-            colors.surface.copy(alpha = if (theme.dark) .78f else .72f),
-            colors.surface.copy(alpha = if (theme.dark) .95f else .92f),
+            colors.surface.copy(alpha = veil),
+            colors.surface.copy(alpha = max(veil, if (theme.dark) .95f else .92f)),
         ))))
 
         val shift = with(LocalDensity.current) { 80.dp.roundToPx() }

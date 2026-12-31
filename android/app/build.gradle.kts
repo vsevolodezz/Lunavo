@@ -29,7 +29,7 @@ android {
         applicationId = "app.lunavo.android"
         minSdk = 33
         targetSdk = 36
-        versionCode = 31
+        versionCode = 32
         versionName = "0.5.0"
         ymValues.forEach { (name, value) ->
             // Invalid or absent debug configuration stays empty; never substitute production values.

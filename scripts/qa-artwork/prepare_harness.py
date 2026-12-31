@@ -34,6 +34,13 @@ t=t.replace(marker,marker+"""
             return
         }
 """);lyrics.write_text(t)
+# Set only the QA copy's reported playhead to a middle lyric for past/current/upcoming comparison.
+edit('app/src/main/kotlin/app/lunavo/android/playback/PlayerConnection.kt',
+     'package app.lunavo.android.playback',
+     'package app.lunavo.android.playback\n\nimport app.lunavo.android.ArtworkQaActivity')
+edit('app/src/main/kotlin/app/lunavo/android/playback/PlayerConnection.kt',
+     'val positionMs: Long get() = controller?.currentPosition ?: 0',
+     'val positionMs: Long get() = ArtworkQaActivity.fixturePositionMs')
 (main/'ArtworkQaActivity.kt').write_text('''package app.lunavo.android
 
 import android.graphics.Bitmap
@@ -77,11 +84,13 @@ class ArtworkFixtureFetcher : Fetcher {
 }
 
 class ArtworkQaActivity : ComponentActivity() {
+    companion object { var fixturePositionMs: Long = 0L }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as App
         val mode = intent.getStringExtra("fixture").orEmpty().takeIf { it == "sync" || it == "plain" }.orEmpty()
+        fixturePositionMs = if (mode == "sync") 15000L else 0L
         val track = Track(id = "synthetic" + if (mode.isEmpty()) "" else "-$mode", title = "Синтетическая обложка", artists = "Проверка качества", coverUri = "fixture.invalid/art/247x247", durationMs = 217000L)
         val state = PlayerState(track = track, durationMs = track.durationMs, playing = false, hasPrevious = true, hasNext = true, attemptIdentity = "visual-only")
         setContent {
