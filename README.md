@@ -51,30 +51,17 @@ Workflow [Lunavo macOS](.github/workflows/macos.yml) собирает отдел
 
 ## Интерфейс
 
-Реальные снимки из тестовых запусков Lunavo с демонстрационными данными и синтетическими обложками, без входа в аккаунт или воспроизведения музыки.
+Так выглядит Lunavo 0.4.5. Это снимки самого приложения: мобильные экраны сняты в эмуляторе Android и симуляторе iPhone, настольные — в Windows и macOS. Обложки, названия и тексты демонстрационные; вход в аккаунт и воспроизведение не использовались.
 
-| Android 13 (0.4.3) · эмулятор | iOS (0.4.3) · iPhone Simulator |
+| Android | iOS |
 |---|---|
-| <img src="docs/screenshots/0.4.3/android-player.png" width="270" alt="Полноэкранный плеер Lunavo для Android"> | <img src="docs/screenshots/0.4.3/ios-player.png" width="270" alt="Полноэкранный плеер Lunavo для iOS"> |
-| [Меню трека](docs/screenshots/0.4.3/android-menu.png) | [Моя волна](docs/screenshots/0.4.3/ios-wave.png) · [Коллекция](docs/screenshots/0.4.3/ios-collection.png) |
+| <img src="docs/screenshots/0.4.5/android-player.png" width="270" alt="Полноэкранный плеер на Android"> | <img src="docs/screenshots/0.4.5/ios-player.png" width="270" alt="Полноэкранный плеер на iPhone"> |
+| [Текст песни](docs/screenshots/0.4.5/android-lyrics.png) · [Меню трека](docs/screenshots/0.4.5/android-menu.png) | [Моя волна](docs/screenshots/0.4.5/ios-wave.png) · [Коллекция](docs/screenshots/0.4.5/ios-collection.png) · [Текст песни](docs/screenshots/0.4.5/ios-lyrics.png) |
 
-### Windows (0.4.3)
-
-Настоящий интерфейс egui на Windows CI.
-
-![Плеер Lunavo для Windows](docs/screenshots/0.4.3/windows-playing.png)
-
-[Очередь и мини-плеер](docs/screenshots/0.4.3/windows-dock.png) · [Эквалайзер](docs/screenshots/0.4.3/windows-sound.png)
-
-### macOS (0.4.4)
-
-Интерфейс приложения из DMG, запущенного на macOS 15 (Intel) в CI.
-
-![Плеер Lunavo для macOS](docs/screenshots/0.4.4/macos-playing.png)
-
-[Очередь и мини-плеер](docs/screenshots/0.4.4/macos-dock.png) · [Эквалайзер](docs/screenshots/0.4.4/macos-sound.png)
-
-Снимки получены в [CI 0.4.3](https://github.com/vsevolodezz/Lunavo/actions/runs/52769828988) и [CI macOS 0.4.4](https://github.com/vsevolodezz/Lunavo/actions/runs/52777909777).
+| Windows | macOS |
+|---|---|
+| ![Плеер на Windows](docs/screenshots/0.4.5/windows-playing.png) | ![Плеер на macOS](docs/screenshots/0.4.5/macos-playing.png) |
+| [Очередь и мини-плеер](docs/screenshots/0.4.5/windows-dock.png) · [Эквалайзер](docs/screenshots/0.4.5/windows-sound.png) | [Очередь и мини-плеер](docs/screenshots/0.4.5/macos-dock.png) · [Эквалайзер](docs/screenshots/0.4.5/macos-sound.png) |
 
 ## Значок и iPhone
 
