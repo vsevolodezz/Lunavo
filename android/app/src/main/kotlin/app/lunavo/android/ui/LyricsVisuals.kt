@@ -33,7 +33,14 @@ internal fun lyricsVisuals(colors: ColorScheme, dark: Boolean): LyricsVisuals {
     var veil = if (dark) .78f else .72f
     fun worst() = colors.surface.copy(alpha = veil).compositeOver(worstCover)
     val sourceInk = colors.onSurface
-    while (veil < 1f && lyricContrast(sourceInk, worst()) < 8.5f) veil = min(1f, veil + .02f)
+    val primary = colors.primary
+    val accentDifference = maxOf(abs(primary.red - sourceInk.red), abs(primary.green - sourceInk.green), abs(primary.blue - sourceInk.blue))
+    val monochrome = accentDifference < .12f
+    // Keep the actual theme hue instead of bleaching a colorful primary into foreground ink.
+    // Increase only the lyrics veil and never chase a contrast the original primary cannot achieve.
+    val accentFloor = if (monochrome) 0f else min(7.25f, lyricContrast(primary, colors.surface) * .86f)
+    while (veil < 1f && (lyricContrast(sourceInk, worst()) < 8.5f || lyricContrast(primary, worst()) < accentFloor))
+        veil = min(1f, veil + .02f)
     val bg = worst()
     val active = if (lyricContrast(sourceInk, bg) >= 8.5f) sourceInk else if (dark) Color.White else Color.Black
 
@@ -50,11 +57,8 @@ internal fun lyricsVisuals(colors: ColorScheme, dark: Boolean): LyricsVisuals {
         // Keep a small margin for conversion from floating-point color to rendered RGB.
         return lerp(from, active, min(1f, hi + .015f))
     }
-    val accent = legible(colors.primary, 7.25f)
-    // Monochrome themes can have the same primary and foreground. Preserve the word boundary
-    // with an intermediate monochrome tone instead of introducing a foreign hue.
-    val difference = maxOf(abs(accent.red - active.red), abs(accent.green - active.green), abs(accent.blue - active.blue))
-    val currentWord = if (difference < .12f) legible(colors.surface, 7.25f) else accent
+    // Only the original palette's near-identical primary should become an intermediate shade.
+    val currentWord = if (monochrome) legible(colors.surface, 7.25f) else legible(primary, 7.25f)
     return LyricsVisuals(
         veil = veil,
         active = active,

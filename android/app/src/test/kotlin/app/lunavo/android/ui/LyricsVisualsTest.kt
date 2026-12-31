@@ -40,6 +40,16 @@ class LyricsVisualsTest {
         }
     }
 
+    @Test fun defaultVioletWordKeepsTheActualAccentRatherThanGrey() {
+        val scheme = schemeFor(app.lunavo.android.data.BRAND_ARGB, true, "content")
+        val v = lyricsVisuals(scheme.colors, true)
+        val bg = scheme.colors.surface.copy(alpha = v.veil).compositeOver(Color.White)
+        assertEquals(scheme.colors.primary, v.currentWord)
+        assertTrue(lyricContrast(v.currentWord, bg) >= 7.25f)
+        assertTrue(v.veil < .95f)
+        println("Default violet: veil=${v.veil}, current=${v.currentWord}, complete=${v.active}, upcoming=${v.upcoming}; actual solid background contrast=${lyricContrast(v.currentWord, scheme.colors.surface)}")
+    }
+
     @Test fun wordProgressWithRealTimingsAndSeeks() {
         val starts = floatArrayOf(1f, 1.8f, 4f)
         val ends = floatArrayOf(1.7f, 3.2f, 4.5f)

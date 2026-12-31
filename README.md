@@ -10,7 +10,7 @@
 |---|---|---|
 | Windows x64 | 0.5.0 | [Установщик](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-Setup.exe) · [Без установки (ZIP)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-Portable.zip) |
 | macOS 12+ | 0.5.0 | [Apple Silicon (DMG)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-macOS-arm64.dmg) · [Intel (DMG)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-macOS-x64.dmg) |
-| Android 13+ | 0.5.0 (33) | [APK с постоянной подписью](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo.apk) |
+| Android 13+ | 0.5.0 (34) | [APK с постоянной подписью](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo.apk) |
 | iPhone / iPad | 0.5.0 (63) | [IPA для самостоятельной подписи](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo.ipa) |
 
 [Что изменилось в 0.5.0 по сравнению с 0.4.6](docs/releases/0.5.0.md)
