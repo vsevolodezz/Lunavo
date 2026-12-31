@@ -1389,7 +1389,7 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = if focus { 18. * scale } else { 16. };
                 if focus { ui.set_max_width((ui.available_width() - 13.).max(40.)); }
-                ui.add_space(edge);
+                ui.add_space(if focus { 12. * scale } else { edge });
                 let running = now.playing && !now.buffering;
                 let id = ui.id().with(("lyrics-clock", &l.track_id, now.attempt));
                 let time = ui.data_mut(|d| {
