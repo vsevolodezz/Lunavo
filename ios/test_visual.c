@@ -98,10 +98,14 @@ int main(void){
     double c=(screen-32)/2.0;
     assert(c-110>=0&&c+110<=screen-32);
     assert(c-110+48<c-32&&c+32<c+62);
-    for(int h=260;h<=900;h++){
-      NowLayout n=nowLayout(w,h);
-      assert(n.cover>=40&&n.cover<=w-20&&n.coverY+n.cover<n.titleY);
-      assert(n.titleY+54<n.actionsY&&n.actionsY+46<n.volumeY&&n.volumeY+44<=h);
+    double fw=screen-32,step=fw*.19;
+    assert(46<=fw/2-step-24&&fw/2-step+24<=fw/2-28&&fw/2+step+24<=fw-46);
+    for(int h=170;h<=900;h+=3)for(int font=1;font<=4;font++){
+      double title=36*font,artist=21*font;
+      NowLayout n=nowLayout(w,h,title,artist);
+      assert(n.cover>=72&&n.cover<=w-12&&n.coverY+n.cover<n.titleY);
+      assert(n.titleY+title+artist+26<=n.contentHeight);
+      assert(n.contentHeight<=h+.001||n.cover==72);
     }
   }
   assert(clampScrollOffset(400,2000,550)==400 && clampScrollOffset(1900,2000,550)==1450 && clampScrollOffset(-2,200,300)==0);
@@ -118,7 +122,7 @@ int main(void){
   assert(clampListCursor(120,120)==60&&clampListCursor(60,60)==0&&clampScrollOffset(1000,900,450)==450);
 
   assert(TrackRowHeight>=44&&TrackRowStride>TrackRowHeight);
-  assert(LunavoDockHeight==2*LunavoDockRadius&&lunavoArtworkRadius(300)==60&&lunavoArtworkRadius(500)==90);
+  assert(LunavoDockHeight==2*LunavoDockRadius&&lunavoArtworkRadius(300)==19.5&&lunavoArtworkRadius(500)==26);
   int palette[MaterialRoleCount];for(int j=0;j<MaterialRoleCount;j++)palette[j]=100+j;
   assert(lunavoResolveColor(palette,LunavoAccent)==palette[Primary]);
   assert(lunavoResolveColor(palette,LunavoOnAccent)==palette[OnPrimary]);

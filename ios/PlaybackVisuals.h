@@ -90,19 +90,19 @@ static CGContextRef backdropTexture(UIImage *image,double blur,NSInteger mode){
   double side=self.bounds.size.width-6;
   if(side<20)return;
   double radius=lunavoArtworkRadius(side);
-  UIBezierPath *border=[UIBezierPath bezierPath];border.lineWidth=1.5;border.lineJoinStyle=1;
+  UIBezierPath *border=[UIBezierPath bezierPath];border.lineWidth=1;border.lineJoinStyle=1;
   for(int i=0;i<=320;i++){
     double x,y;coverPerimeterPoint(side,radius,i/320.,&x,&y);
     if(!i)[border moveToPoint:(CGPoint){x+3,y+3}];else [border addLineToPoint:(CGPoint){x+3,y+3}];
   }
-  [border closePath];[visualColor(self.accent,.49) setStroke];[border stroke];
+  [border closePath];[visualColor(self.accent,.26) setStroke];[border stroke];
   if(!self.moving)return;
   UIBezierPath *arc=[UIBezierPath bezierPath];arc.lineCapStyle=arc.lineJoinStyle=1;
   for(int i=0;i<=48;i++){
     double x,y;coverPerimeterPoint(side,radius,self.phase+i/320.,&x,&y);
     if(!i)[arc moveToPoint:(CGPoint){x+3,y+3}];else [arc addLineToPoint:(CGPoint){x+3,y+3}];
   }
-  arc.lineWidth=5;[visualColor(self.accent,.15) setStroke];[arc stroke];
-  arc.lineWidth=2.5;[visualColor(self.accent,.98) setStroke];[arc stroke];
+  arc.lineWidth=3.5;[visualColor(self.accent,.15) setStroke];[arc stroke];
+  arc.lineWidth=1.75;[visualColor(self.accent,.98) setStroke];[arc stroke];
 }
 @end

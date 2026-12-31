@@ -32,14 +32,16 @@ static WaveLayout waveLayout(double w){
   if(g.core<72)g.core=72;
   return g;
 }
-typedef struct { double cover,coverY,titleY,actionsY,volumeY; } NowLayout;
-static NowLayout nowLayout(double w,double h){
-  // 54pt titles, 46pt action row, 44pt volume, 20pt gaps.
-  double room=h-164,side=w-20;
-  if(side>room)side=room;
-  if(side<40)side=40;
-  double y=(h-side-164)/2;if(y<0)y=0;
-  return (NowLayout){side,y+3,y+side+9,y+side+67,y+side+117};
+/* Body sits between the header and the pinned transport. Reserve the chip's
+ * line even for an original recording so changing versions never moves the art. */
+typedef struct { double cover,coverY,titleY,contentHeight; } NowLayout;
+static NowLayout nowLayout(double w,double h,double titleH,double artistH){
+  double meta=12+titleH+2+artistH+4+20+6,side=w-12;
+  if(side>420)side=420;
+  if(side>h-meta-4)side=h-meta-4;
+  if(side<72)side=72;
+  double y=(h-side-meta)*.5;if(y<2)y=2;
+  return (NowLayout){side,y,y+side+12,y+side+meta};
 }
 static double clampScrollOffset(double y,double content,double viewport){
   double limit=content-viewport;
@@ -69,7 +71,7 @@ static inline double scrubTime(double current,double duration,double fraction,in
 /* Lunavo's native desktop/phone signature geometry. */
 enum { LunavoDockHeight=72,LunavoDockRadius=36,LunavoMiniCoverRadius=14,
        LunavoCardRadius=24,LunavoPanelRadius=26,LunavoRowRadius=18 };
-static inline double lunavoArtworkRadius(double side){return visualClamp(side*.20,8,90);}
+static inline double lunavoArtworkRadius(double side){return visualClamp(side*.065,8,26);}
 static inline double lunavoControlRadius(double height){return height*.46;}
 static inline int miniStepAvailable(int step,long index,unsigned long count,int wave){
   if(index<0||!count||(unsigned long)index>=count)return 0;

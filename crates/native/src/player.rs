@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+#[path = "windows_player.rs"]
+mod windows_player;
 use super::*;
 use std::f32::consts::TAU;
 
@@ -836,12 +839,18 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 return;
             }
-            if self.dock.take().is_none() {
+            if cfg!(windows) && matches!(self.page, Page::Playing | Page::Lyrics) {
+                self.back()
+            } else if self.dock.take().is_none() {
                 self.back()
             }
         }
     }
     fn progress(&self, ui: &mut Ui, now: &PlayerSnapshot, compact: bool) {
+        self.seek_bar(ui, now, |painter, p, r, fraction, phase| paint_seek(painter, p, r, fraction, phase, compact));
+    }
+    fn seek_bar(&self, ui: &mut Ui, now: &PlayerSnapshot,
+        paint: impl FnOnce(&Painter, Palette, Rect, f32, f32)) {
         let (r, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 16.), Sense::click_and_drag());
         let width = r.width().max(1.);
@@ -854,7 +863,7 @@ impl App {
             current
         };
         let phase = if now.playing { self.motion.phase * 5. } else { 0. };
-        paint_seek(ui.painter(), self.p, r, fraction, phase, compact);
+        paint(ui.painter(), self.p, r, fraction, phase);
         if response.hovered() && now.duration_ms > 0 {
             if let Some(pos) = response.hover_pos() {
                 let ms = (now.duration_ms as f32 * ((pos.x - r.left()) / width).clamp(0., 1.))
@@ -1220,6 +1229,9 @@ impl App {
         self.progress(ui, now, false);
     }
     pub fn lyrics(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool) {
+        self.lyrics_content(ui, now, in_dock, false)
+    }
+    fn lyrics_content(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool, focus: bool) {
         let mut l = self.s.lyrics.snapshot();
         if self.smoke {
             let scenario = std::env::args().nth(2).unwrap_or_default();
@@ -1265,7 +1277,7 @@ impl App {
         let ink = readable(self.p.ink, bg);
         let muted = readable(bg.lerp_to_gamma(ink, 0.70), bg);
         let accent = readable(self.p.accent, bg);
-        if !in_dock {
+        if !in_dock && !focus {
             ui.heading("Текст");
         }
         if now.track.is_none() {
@@ -1298,7 +1310,7 @@ impl App {
                 .id_salt(("plain", &l.track_id, now.attempt))
                 .show(ui, |ui| {
                     for line in l.lines.iter() {
-                        ui.label(RichText::new(line.text()).size(18.).color(ink));
+                        ui.label(RichText::new(line.text()).size(if focus { 22. } else { 18. }).color(ink));
                     }
                 });
             return;
@@ -1319,7 +1331,8 @@ impl App {
         ScrollArea::vertical()
             .id_salt(("lyrics", &l.track_id, now.attempt))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 16.;
+                ui.spacing_mut().item_spacing.y = if focus { 18. } else { 16. };
+                if focus { ui.set_max_width((ui.available_width() - 13.).max(40.)); }
                 ui.add_space(edge);
                 let running = now.playing && !now.buffering;
                 let id = ui.id().with(("lyrics-clock", &l.track_id, now.attempt));
@@ -1353,7 +1366,9 @@ impl App {
                             text,
                             0.,
                             TextFormat {
-                                font_id: FontId::proportional(25.),
+                                font_id: if focus {
+                                    dock_font(if ui.available_width() >= 440. { 30. } else { 24. }, active)
+                                } else { FontId::proportional(25.) },
                                 color,
                                 ..Default::default()
                             },
@@ -1382,7 +1397,19 @@ impl App {
                             }
                         }
                     }
-                    let response = ui.add(Label::new(job).sense(Sense::click()));
+                    let response = if focus {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.;
+                            ui.add_space(12.);
+                            ui.add(Label::new(job).wrap().sense(Sense::click()))
+                        }).inner
+                    } else { ui.add(Label::new(job).sense(Sense::click())) };
+                    if focus && active {
+                        let r = response.rect;
+                        let mark = Rect::from_min_size(pos2(r.left() - 11., r.top() + 2.),
+                            vec2(3., (r.height() - 4.).max(4.)));
+                        ui.painter().rect_filled(mark, 2, accent);
+                    }
                     if response.clicked() {
                         self.s.player.seek_displayed(now.attempt, (line.start() * 1000.) as i64, false)
                     }
@@ -1402,6 +1429,57 @@ impl App {
                 }
                 ui.add_space(edge);
             });
+    }
+    fn playing_cover(&mut self, ui: &mut Ui, now: &PlayerSnapshot, size: f32) -> Response {
+        let target = if now.levels_wanted && now.playing && !now.buffering {
+            now.level.clamp(0., 1.) as f32
+        } else {
+            0.
+        };
+        let dt = ui.input(|i| i.stable_dt.min(0.08));
+        let pulse = ui.data_mut(|d| {
+            let level = d.get_temp_mut_or_insert_with(Id::new("cover-envelope"), || 0_f32);
+            let tau = if target > *level { 0.065 } else { 0.29 };
+            *level += (target - *level) * (1. - (-dt / tau).exp());
+            *level
+        });
+        if (pulse - target).abs() > 0.002 {
+            ui.ctx().request_repaint();
+        }
+        let pad = size * 0.023 * (1. - pulse);
+        ui.add_space(pad);
+        let tile = size - 2. * pad;
+        let response = self.art.draw(ui, &now.cover_file, tile, self.p);
+        if self.s.settings.get_bool(K::CoverSpin) {
+            let r = response.rect.expand(5.);
+            let radius = cover_radius(tile) as f32 + 5.;
+            let painter = ui.painter();
+            painter.rect_stroke(
+                r,
+                radius as u8,
+                Stroke::new(1.5_f32, self.p.accent.gamma_multiply(0.65)),
+                StrokeKind::Middle,
+            );
+            if now.playing {
+                // Follow the same rounded rectangle, including its straight sections.
+                let side = r.width() - 2. * radius;
+                let arc = radius * TAU / 4.;
+                let point = |u: f32| {
+                    let q = u.rem_euclid(1.) * 4.;
+                    let angle = q.floor() * TAU / 4.;
+                    let d = q.fract() * (side + arc);
+                    let mut v = vec2(d.min(side) - side / 2., -side / 2.);
+                    let a = (d - side).max(0.) / radius - TAU / 4.;
+                    v += Vec2::angled(a) * radius;
+                    r.center() + emath::Rot2::from_angle(angle) * v
+                };
+                let phase = self.motion.phase * 0.035;
+                let path = (0..=48).map(|i| point(phase + i as f32 / 320.)).collect();
+                painter.add(Shape::line(path, Stroke::new(2.5_f32, self.p.accent)));
+            }
+        }
+        ui.add_space(pad);
+        response
     }
     pub fn playing(&mut self, ui: &mut Ui, now: &PlayerSnapshot) {
         ui.allocate_ui_with_layout(
@@ -1474,54 +1552,7 @@ impl App {
             .max(64.);
         self.request_cover(cover_target(size, ui.ctx().pixels_per_point(), ui.input(|i| i.max_texture_side)));
         ui.vertical_centered(|ui| {
-            let target = if now.levels_wanted && now.playing && !now.buffering {
-                now.level.clamp(0., 1.) as f32
-            } else {
-                0.
-            };
-            let dt = ui.input(|i| i.stable_dt.min(0.08));
-            let pulse = ui.data_mut(|d| {
-                let level = d.get_temp_mut_or_insert_with(Id::new("cover-envelope"), || 0_f32);
-                let tau = if target > *level { 0.065 } else { 0.29 };
-                *level += (target - *level) * (1. - (-dt / tau).exp());
-                *level
-            });
-            if (pulse - target).abs() > 0.002 {
-                ui.ctx().request_repaint();
-            }
-            let pad = size * 0.023 * (1. - pulse);
-            ui.add_space(pad);
-            let tile = size - 2. * pad;
-            let response = self.art.draw(ui, &now.cover_file, tile, self.p);
-            if self.s.settings.get_bool(K::CoverSpin) {
-                let r = response.rect.expand(5.);
-                let radius = cover_radius(tile) as f32 + 5.;
-                let painter = ui.painter();
-                painter.rect_stroke(
-                    r,
-                    radius as u8,
-                    Stroke::new(1.5_f32, self.p.accent.gamma_multiply(0.65)),
-                    StrokeKind::Middle,
-                );
-                if now.playing {
-                    // Follow the same rounded rectangle, including its straight sections.
-                    let side = r.width() - 2. * radius;
-                    let arc = radius * TAU / 4.;
-                    let point = |u: f32| {
-                        let q = u.rem_euclid(1.) * 4.;
-                        let angle = q.floor() * TAU / 4.;
-                        let d = q.fract() * (side + arc);
-                        let mut v = vec2(d.min(side) - side / 2., -side / 2.);
-                        let a = (d - side).max(0.) / radius - TAU / 4.;
-                        v += Vec2::angled(a) * radius;
-                        r.center() + emath::Rot2::from_angle(angle) * v
-                    };
-                    let phase = self.motion.phase * 0.035;
-                    let path = (0..=48).map(|i| point(phase + i as f32 / 320.)).collect();
-                    painter.add(Shape::line(path, Stroke::new(2.5_f32, self.p.accent)));
-                }
-            }
-            ui.add_space(pad);
+            self.playing_cover(ui, now, size);
             if let Some(t) = &now.track {
                 ui.add(Label::new(RichText::new(&t.title).size(27.).strong()).truncate())
                     .on_hover_text(&t.title);
