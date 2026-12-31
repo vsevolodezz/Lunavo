@@ -16,5 +16,10 @@ int main(void) {
       return 5;
   }
   if(lyricTapRowHeight(10)!=44||lyricTapRowHeight(32)!=44||lyricTapRowHeight(91)!=103)return 6;
+  if(lyricScrollTarget(10,44,560,1200)!=0||
+      lyricScrollTarget(300,56,500,1400)!=78||
+      lyricScrollTarget(1170,44,500,1200)!=700||
+      lyricScrollTarget(100,44,560,380)!=0)return 7;
+  if(lyricFadeFraction(480)!=.05||lyricFadeFraction(50)!=.22||lyricFadeFraction(1600)!=.02)return 8;
   return 0;
 }

@@ -611,8 +611,10 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   UITextField *field;
   UISlider *progress;
   MPVolumeView *systemVolumeView;
+  int systemVolumeAccent;
   UILabel *timerLabel, *durationLabel, *status,*miniSubtitle,*nowBadge;
   UIView *lyricFocusBar;
+  CAGradientLayer *lyricEdgeMask;
   UILabel *visualValueLabels[2];
   UIButton *playButton, *waveButton,*miniOpenButton,*lyricsTrackMenuButton;
   UIView *miniDock,*miniViewport,*miniContent,*miniPreview,*miniOutgoingStage,*miniOutgoingContent,*cardMotionStage;
@@ -775,7 +777,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 #ifdef LUNAVO_CI_OFFLINE
   // Only an explicitly requested offline Simulator run gets demo media.
   NSArray *args=NSProcessInfo.processInfo.arguments;
-  if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]){
+  if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
+      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]){
     NSURL *file=[NSBundle.mainBundle URLForResource:@"LunavoPreviewSilence" withExtension:@"wav"];
     NSCAssert(file,@"Missing Simulator-only silent fixture");
     track=@{@"id":@"preview-01",@"title":@"После дождя",@"artists":@[@{@"name":@"Северный свет"}],@"durationMs":@228000};
@@ -785,7 +788,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     player=[AVPlayer playerWithURL:file];player.muted=YES;
     lines=@[@"Стихает дождь на мостовой",@"В витринах тёплый, жёлтый свет",@"И город снова дышит светом",@"Там, где растаял шум дождя",@"Останется лишь этот вечер"];
     times=@[@18,@45,@78,@109,@137];lyricState=LyricFound;
-    [player seekToTime:(CMTime){81,1,1,0} toleranceBefore:(CMTime){0,1,1,0} toleranceAfter:(CMTime){0,1,1,0}];
+    if([args containsObject:@"-LunavoPreviewLyricsPlain"]){times=nil;lines=[lines arrayByAddingObjectsFromArray:lines];}
+    long fixtureTime=[args containsObject:@"-LunavoPreviewLyricsEarly"]?19:81;
+    [player seekToTime:(CMTime){fixtureTime,1,1,0} toleranceBefore:(CMTime){0,1,1,0} toleranceAfter:(CMTime){0,1,1,0}];
     return;
   }
 #endif
@@ -804,9 +809,20 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [super viewDidAppear:animated];
 #ifdef LUNAVO_CI_OFFLINE
   NSArray *args=NSProcessInfo.processInfo.arguments;
-  if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]){
+  if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
+      [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]){
     [self open];
-    if([args containsObject:@"-LunavoPreviewLyrics"]){UIButton *tab=[UIButton new];tab.tag=Lyrics;[self panel:tab];}
+    // This offline-only path exercises the same production draw and panel
+    // transitions, without inspecting the private native slider or its value.
+    MPVolumeView *volume=systemVolumeView;
+    NSCAssert(volume&&volume.superview==self.view&&!volume.hidden,@"Missing Simulator preview volume control");
+    [self draw];[self applyPlaybackColors];[self draw];
+    NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&!volume.hidden,@"System volume view replaced during player redraw");
+    [self go:Lyrics];
+    NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&volume.hidden,@"Volume view left visible or replaced in lyrics");
+    [self go:Now];
+    NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&!volume.hidden,@"Volume view replaced on player return");
+    if(![args containsObject:@"-LunavoPreviewNow"]){UIButton *tab=[UIButton new];tab.tag=Lyrics;[self panel:tab];}
     return;
   }
 #endif
@@ -1211,7 +1227,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (void)applyPlaybackColors {
   UIColor *accent=visualColor(visualAccent,1);
   playButton.backgroundColor=waveButton.backgroundColor=activeNav.backgroundColor=accent;
-  progress.thumbTintColor=accent;systemVolumeView.tintColor=accent;
+  progress.thumbTintColor=accent;
   if(progress){
     UIImage *thumb=[[UIImage systemImageNamed:seekRibbon.editorial?@"circle.fill":@"capsule.portrait.fill"
       withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:seekRibbon.editorial?10:16 weight:seekRibbon.editorial?4:6]]
@@ -1223,7 +1239,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     seekRibbon.leftInset=from.origin.x+from.size.width/2;
     seekRibbon.rightInset=progress.bounds.size.width-to.origin.x-to.size.width/2;
   }
-  if(systemVolumeView){
+  if(systemVolumeView&&systemVolumeAccent!=visualAccent){
+    systemVolumeAccent=visualAccent;systemVolumeView.tintColor=accent;
     UIImage *thumb=[[UIImage systemImageNamed:@"circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:4]]
         imageWithTintColor:accent renderingMode:1];
     [systemVolumeView setVolumeThumbImage:thumb forState:0];
@@ -1418,7 +1435,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   self.view.backgroundColor = rgb(LunavoCanvas);
   [lyricsClock invalidate];
   lyricsClock = nil;
-  lyricViews=lyricJumpButtons=nil;lyricCreditsPanel=nil;lyricIdleFont=lyricActiveFont=nil;
+  lyricViews=lyricJumpButtons=nil;lyricCreditsPanel=nil;lyricIdleFont=lyricActiveFont=nil;lyricEdgeMask=nil;
   thumbs = [NSMutableArray new];
   images = [NSMutableArray new];
   if(miniDragging){miniDragging=0;miniPendingStep=0;[miniMotionClock invalidate];miniMotionClock=nil;
@@ -1426,11 +1443,14 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   nowImage=nil;dockImage=nil;miniOpenButton=nil;lyricsTrackMenuButton=nil;miniDock=nil;miniViewport=nil;miniContent=nil;miniPreview=nil;miniPreviewTrack=nil;miniPreviewStep=0;coverShell=nil;coverFrame=nil;
   ribbon=seekRibbon=nil;activeNav=nil;
   NSArray *old=self.view.subviews;
-  for(NSUInteger i=0;i<old.count;i++)if(old[i]!=backdrop&&old[i]!=themeOverlay&&old[i]!=themeBackground&&old[i]!=miniOutgoingStage&&old[i]!=cardMotionStage)[(UIView *)old[i] removeFromSuperview];
+  // MPVolumeView owns native route-volume observation. Recreating or restyling
+  // it on each player redraw briefly displays zero while that observer starts.
+  for(NSUInteger i=0;i<old.count;i++)if(old[i]!=backdrop&&old[i]!=themeOverlay&&old[i]!=themeBackground&&old[i]!=miniOutgoingStage&&old[i]!=cardMotionStage&&old[i]!=systemVolumeView)[(UIView *)old[i] removeFromSuperview];
+  if(systemVolumeView&&page!=Now&&!systemVolumeView.hidden)systemVolumeView.hidden=1;
   if(!backdrop){backdrop=[LunavoBackdrop new];backdrop.frame=self.view.bounds;[self.view addSubview:backdrop];}
   field = nil;
   s3EnabledSwitch=nil; s3Status=nil;batchButton=nil;batchStatus=nil;
-  progress=nil;systemVolumeView=nil;
+  progress=nil;
   durationLabel=timerLabel=nil;
   for(int j=0;j<4;j++)curveButtons[j]=nil;
   for(int j=0;j<10;j++){gainButtons[j]=nil;eqSliders[j]=nil;}
@@ -1556,8 +1576,15 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       if(page==Now){
         SystemVolumeLayout vol=systemVolumeLayout(fw-12);
         symbolView(footer,R(6,164+extra*.83,22,22),@"speaker.wave.2.fill",LunavoMutedInk);
-        systemVolumeView=[MPVolumeView new];systemVolumeView.frame=R(6+vol.x,154+extra*.83,vol.width,vol.height);
-        systemVolumeView.showsVolumeSlider=1;systemVolumeView.tintColor=rgb(LunavoAccent);[footer addSubview:systemVolumeView];
+        if(!systemVolumeView){
+          systemVolumeView=[MPVolumeView new];systemVolumeView.showsVolumeSlider=1;systemVolumeAccent=-1;
+        }
+        // Keep the OS control attached to a stable root rather than the transient footer.
+        if(systemVolumeView.superview!=self.view)[self.view addSubview:systemVolumeView];
+        CGRect frame=R(16+6+vol.x,end+154+extra*.83,vol.width,vol.height),previousFrame=systemVolumeView.frame;
+        if(frame.origin.x!=previousFrame.origin.x||frame.origin.y!=previousFrame.origin.y||
+            frame.size.width!=previousFrame.size.width||frame.size.height!=previousFrame.size.height)systemVolumeView.frame=frame;
+        if(systemVolumeView.hidden)systemVolumeView.hidden=0;
       }
     }
   }
@@ -2137,7 +2164,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       }
       body.scrollEnabled=pos>h;
     }
-    if(times.count&&pos<h*.43)pos=h*.43;
+    // Natural opening: center a timed line only when prior content permits it.
+    if(lines.count)pos=10;
     if(times.count){
       lyricFocusBar=[UIView new];lyricFocusBar.backgroundColor=rgb(LunavoAccent);rounded(lyricFocusBar,1.5);
       lyricFocusBar.userInteractionEnabled=0;lyricFocusBar.hidden=1;[body addSubview:lyricFocusBar];
@@ -2146,13 +2174,13 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     UIFontMetrics *metrics=[UIFontMetrics defaultMetrics];
     lyricIdleFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:20 weight:.05]];
     lyricActiveFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:28 weight:.55]];
-    UIFont *plainFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:25 weight:.35]];
+    UIFont *plainFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:21 weight:.08]];
     lyricJumpButtons=[NSMutableArray new];lyricRowsStart=pos;
     for(NSUInteger i=0;i<lines.count;i++){
       UILabel *line=label(body,R(lx,pos,lyricWidth,32),lines[i],20,times.count?LunavoMutedInk:LunavoInk);
       line.numberOfLines=0;line.font=times.count?lyricIdleFont:plainFont;
       double textH=[line sizeThatFits:(CGSize){lyricWidth,10000}].height+4;
-      double rowH=times.count?lyricTapRowHeight(textH):textH+22;
+      double rowH=times.count?lyricTapRowHeight(textH):textH+13;
       line.frame=R(lx,pos+(rowH-textH)/2,lyricWidth,textH);
       if(times.count){
         line.isAccessibilityElement=0;[lyricViews addObject:line];
@@ -2179,8 +2207,16 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     }
     lyricCreditsPanel.frame=R(0,creditTop,w,pos);pos+=creditTop;
     if (times.count) {
-      pos += h * 0.45;
+      pos += h * .45;
       [self syncLyricsClock];
+    }
+    if(lines.count){
+      // Alpha mask follows the scroll view's bounds, fading only the bottom
+      // edge into the live backdrop instead of abruptly chopping a line.
+      lyricEdgeMask=[CAGradientLayer new];lyricEdgeMask.startPoint=(CGPoint){.5,0};lyricEdgeMask.endPoint=(CGPoint){.5,1};
+      lyricEdgeMask.colors=@[(__bridge id)visualColor(0,1).CGColor,(__bridge id)visualColor(0,1).CGColor,(__bridge id)visualColor(0,0).CGColor];
+      body.layer.mask=lyricEdgeMask;[self updateLyricEdgeMask];
+      pos+=12; // trailing breathing room keeps the last line above the fade.
     }
   }
   [self applyPlaybackColors];
@@ -2189,6 +2225,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [self layoutQueueFeedback];
   if(keepFocus&&field){field.text=editText;[field becomeFirstResponder];}
   if (retainPosition) body.contentOffset=(CGPoint){0,clampScrollOffset(oldOffset.y,body.contentSize.height,body.bounds.size.height)};
+  if(page==Now&&systemVolumeView)[self.view bringSubviewToFront:systemVolumeView];
   [self showThemeTransition];[self showMiniMotion];
   if(cardMotionStage)[self.view bringSubviewToFront:cardMotionStage];
 }
@@ -4364,6 +4401,19 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (progress || ribbon)
     [self displayPosition];
 }
+- (void)updateLyricEdgeMask {
+  if(page!=Lyrics||!lyricEdgeMask||!body)return;
+  CGRect viewport=body.bounds;
+  if(viewport.size.height<=0)return;
+  [CATransaction begin];[CATransaction setDisableActions:1];
+  if(lyricEdgeMask.frame.size.height!=viewport.size.height)
+    lyricEdgeMask.locations=@[@0.0,@(1-lyricFadeFraction(viewport.size.height)),@1.0];
+  lyricEdgeMask.frame=viewport;
+  [CATransaction commit];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)scroll {
+  if(scroll==body)[self updateLyricEdgeMask];
+}
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scroll {
   if (scroll != body || page != Lyrics)
     return;
@@ -4496,12 +4546,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (changed || followAgain) {
     followAgain = 0;
     UILabel *line = current >= 0 ? lyricViews[current] : nil;
-    double y = line ? line.frame.origin.y +
-                          (line.frame.size.height - body.bounds.size.height) / 2
-                    : 0;
-    scrollFrom = body.contentOffset.y;
-    scrollTo =
-        limitTime(y, 0, body.contentSize.height - body.bounds.size.height);
+    scrollFrom=body.contentOffset.y;
+    scrollTo=line?lyricScrollTarget(line.frame.origin.y,line.frame.size.height,body.bounds.size.height,body.contentSize.height):0;
     scrollStart = clock;
     scrollTime = lineTravel(scrollTo - scrollFrom);
     if (UIAccessibilityIsReduceMotionEnabled()) {

@@ -48,7 +48,7 @@ else:
     run("ld.lld","-flavor","darwin","-arch","arm64","-platform_version","ios","15.0","17.0","-no_adhoc_codesign","-o",out/"Lunavo",out/"main.o",*libs)
 info = dict(CFBundleExecutable="Lunavo",CFBundleName="Lunavo",CFBundleDisplayName="Lunavo",
     CFBundleIdentifier="com.vsevolodezz.lunavo",CFBundlePackageType="APPL",
-    CFBundleShortVersionString="0.4.6",CFBundleVersion="59",CFBundleInfoDictionaryVersion="6.0",
+    CFBundleShortVersionString="0.4.6",CFBundleVersion="60",CFBundleInfoDictionaryVersion="6.0",
     UIBackgroundModes=["audio"],UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
         UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[
@@ -105,7 +105,7 @@ with zipfile.ZipFile(ipa) as archive:
     # The 0.1.16 cross-build emitted hidden instead of isHidden and crashed at launch.
     assert {b"isHidden",b"setHidden:",b"isTracking",b"isOn",b"isDragging",b"isDecelerating"}<=selectors
     assert not {b"hidden",b"tracking",b"on",b"dragging",b"decelerating"}&selectors
-    assert {b"preferredContentSizeCategory",b"defaultMetrics",b"scaledFontForFont:",b"seekChanged:",b"setIsAccessibilityElement:",b"objectForInfoDictionaryKey:",b"checkForUpdate",b"pauseUpdateCheck",b"setShowsVolumeSlider:",b"alertControllerWithTitle:message:preferredStyle:",b"actionWithTitle:style:handler:"}<=selectors
+    assert {b"preferredContentSizeCategory",b"defaultMetrics",b"scaledFontForFont:",b"seekChanged:",b"setIsAccessibilityElement:",b"objectForInfoDictionaryKey:",b"checkForUpdate",b"pauseUpdateCheck",b"setShowsVolumeSlider:",b"setVolumeThumbImage:forState:",b"alertControllerWithTitle:message:preferredStyle:",b"actionWithTitle:style:handler:"}<=selectors
     assert b"setOutputVolume:" not in selectors and b"volume:" not in selectors
     assert {b"removeObserver:name:object:",b"timeControlStatus",b"userInfo",b"isMainThread",b"audioInterrupted:",b"audioRouteChanged:",b"audioServicesReset:"}<=selectors
     assert b"removeObserver:" not in selectors

@@ -19,3 +19,11 @@ static double lineTravel(double distance) {
 static inline double lyricTapRowHeight(double textHeight){
   return textHeight+12>44?textHeight+12:44;
 }
+/* First rows stay near the header; subsequent rows scroll toward center. */
+static inline double lyricScrollTarget(double y,double lineH,double viewport,double content){
+  double max=content-viewport;if(!(max>0))return 0;
+  return limitTime(y+(lineH-viewport)*.5,0,max);
+}
+static inline double lyricFadeFraction(double viewport){
+  return viewport>0?limitTime(24./viewport,.02,.22):.22;
+}
