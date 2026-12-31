@@ -16,7 +16,7 @@ impl FocusLayout {
         let w = bounds.width();
         let h = bounds.height();
         let wide = w >= 670.;
-        let scale = if wide { (w / 800.).min(h / 500.).clamp(0.75, 2.) }
+        let scale = if wide { (w / 800.).min(h / 500.).clamp(0.75, 2.5) }
                     else { (w / 390.).min(h / 420.).clamp(0.75, 1.15) };
         let width = if wide { w.min(870. * scale) } else { w };
         let height = h.min(540. * scale);
@@ -223,7 +223,8 @@ impl App {
                 ui.set_opacity(0.45 + 0.55 * reveal);
                 let (stage, header_scale) = FocusLayout::stage(ui.available_rect_before_wrap());
                 let header_w = stage.width();
-                let header_scale = header_scale.clamp(1., 1.35);
+                let header_scale = header_scale.clamp(1., 1.55);
+                ui.add_space((stage.top() - ui.available_rect_before_wrap().top()).max(0.));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
                     ui.add_space((ui.available_width() - header_w).max(0.) / 2.);
@@ -259,6 +260,7 @@ impl App {
                 }
                 let mut bounds = ui.available_rect_before_wrap();
                 bounds.min.y += 6. + 6. * (1. - reveal);
+                bounds.max.y = bounds.max.y.min(stage.bottom());
                 if bounds.height() < 150. { return; }
                 let layout = FocusLayout::new(bounds, lyrics);
                 self.request_cover(cover_target(layout.cover.width(), ctx.pixels_per_point(), ui.input(|i| i.max_texture_side)));
@@ -313,8 +315,8 @@ fn desktop_focus_scales_from_hd_to_4k_without_stretching_controls() {
         for (w, h) in [(1920., 1080.), (2560., 1440.), (3840., 2160.)] {
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(w / dpi - 48., h / dpi - 104.));
             let l = FocusLayout::new(bounds, false);
-            assert!(l.scale >= 0.8 && l.scale <= 2.);
-            assert!(l.cover.width() <= 700. && bounds.contains_rect(l.cover));
+            assert!(l.scale >= 0.8 && l.scale <= 2.5);
+            assert!(l.cover.width() <= 875. && bounds.contains_rect(l.cover));
             assert!(l.transport.width() <= 500. * l.scale);
             assert!(l.transport.width() >= 365. * l.scale);
             assert!(l.transport.height() >= 136. * l.scale - 0.1);
