@@ -76,11 +76,14 @@ static inline LunavoLyricColors lunavoEditorialLyricColors(int surface,int ink,i
   // Current word uses the actual theme accent, not a slight tint of completed ink.
   // If the accent cannot be read, move only as far toward the readable ink as needed.
   int word=lunavoTextContrast(accent,background)>=4.58?accent:lunavoReadingTone(accent,active,background,4.58);
-  int delta=0;
+  int delta=0,futureDelta=0;
   for(int shift=16;shift>=0;shift-=8){
     int d=((word>>shift)&255)-((active>>shift)&255);if(d<0)d=-d;if(d>delta)delta=d;
+    int f=((word>>shift)&255)-((past>>shift)&255);if(f<0)f=-f;if(f>futureDelta)futureDelta=f;
   }
-  // With near-monochrome themes the current word has a non-colour cue too.
-  int underline=delta<48||lunavoTextContrast(word,active)<1.17;
+  // A near-monochrome current word must stand out from BOTH surrounding
+  // states. A distinctly coloured accent needs no extra decoration.
+  int underline=delta<48||lunavoTextContrast(word,active)<1.17||futureDelta<35||
+    (futureDelta<48&&lunavoTextContrast(word,past)<1.17);
   return (LunavoLyricColors){past,upcoming,active,word,underline};
 }

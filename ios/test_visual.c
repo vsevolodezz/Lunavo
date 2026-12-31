@@ -53,9 +53,18 @@ int main(void){
     double p=lunavoTextContrast(c.past,background),u=lunavoTextContrast(c.upcoming,background),a=lunavoTextContrast(c.active,background);
     assert(p>=4.5&&u>=p*1.14&&a>=u*1.13&&a>=7);
     assert(lunavoTextContrast(c.word,background)>=4.5);
-    int delta=0;for(int shift=16;shift>=0;shift-=8){int d=((c.word>>shift)&255)-((c.active>>shift)&255);if(d<0)d=-d;if(d>delta)delta=d;}
-    assert(c.underlineWord||delta>=48);
+    int delta=0,futureDelta=0;for(int shift=16;shift>=0;shift-=8){
+      int d=((c.word>>shift)&255)-((c.active>>shift)&255);if(d<0)d=-d;if(d>delta)delta=d;
+      int f=((c.word>>shift)&255)-((c.past>>shift)&255);if(f<0)f=-f;if(f>futureDelta)futureDelta=f;
+    }
+    assert(c.underlineWord||(delta>=48&&lunavoTextContrast(c.word,c.active)>=1.17&&futureDelta>=35&&
+        (futureDelta>=48||lunavoTextContrast(c.word,c.past)>=1.17)));
   }
+  // Actual neutral light palette: current accent resembles the future ink.
+  assert(lunavoEditorialLyricColors(0xfdf8fa,0x1c1b1d,0x635b6a,0xffcc00,0).underlineWord);
+  // Saturated accents distinct from both surrounding roles remain unadorned.
+  assert(!lunavoEditorialLyricColors(0x16111b,0xe9dfee,0xffcc00,0x9c4dff,1).underlineWord);
+
   // Native system slider is always visible with a full-width 44pt row.
   for(int w=284;w<=404;w++){
     SystemVolumeLayout l=systemVolumeLayout(w);
