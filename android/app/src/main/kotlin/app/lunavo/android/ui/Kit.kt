@@ -111,6 +111,7 @@ fun WavyProgress(
     phaseSpeed: Float = 2 * PI.toFloat(),
     showCursor: Boolean = false,
     seekKey: Any? = null,
+    cursorRadius: Dp = thickness * 1.15f,
 ) {
     val colors = MaterialTheme.colorScheme
     val amp by animateDpAsState(if (wavy) amplitude else 0.dp, tween(Motion.SpatialDefault, easing = Motion.Emphasized), label = "amp")
@@ -197,7 +198,7 @@ fun WavyProgress(
             }
             drawPath(path, colors.primary, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
-        if (showCursor) drawCircle(colors.primary, stroke * 1.15f, Offset(activeEnd, cy))
+        if (showCursor) drawCircle(colors.primary, cursorRadius.toPx(), Offset(activeEnd, cy))
     }
 }
 

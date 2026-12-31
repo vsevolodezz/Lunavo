@@ -109,47 +109,60 @@ import kotlinx.coroutines.flow.collectLatest
 internal fun TrackCard(track: Track, state: PlayerState, app: App, open: Boolean, onOpenPage: (String) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val fontScale = LocalDensity.current.fontScale
-        val layout = remember(maxWidth, maxHeight, fontScale) { nowCardLayout(maxWidth.value, maxHeight.value, fontScale) }
+        val source by app.saynex.source.collectAsStateWithLifecycle()
+        val permission by app.saynex.permission.collectAsStateWithLifecycle()
+        val replaced = source?.let { it.trackId == track.id && it.generation == permission.generation &&
+            it.ready && (it.ownerReplacement || permission.enabled && it.entry != null) } == true
+        val layout = remember(maxWidth, maxHeight, fontScale, replaced) { nowCardLayout(maxWidth.value, maxHeight.value, fontScale, replaced) }
+        val simpleActions = !layout.actionsOnInfo && layout.cover >= 48f && layout.volume == CardVolume.Separate &&
+            expandedTransport(layout.rightWidth - 2f * footerHorizontalInset(layout.rightWidth))
         val volume = rememberMediaVolume()
         var showVolume by remember { mutableStateOf(false) }
         val artwork: @Composable () -> Unit = {
             if (layout.cover > 0f) RoundedCover(track, state, app, open, layout.cover.dp)
         }
-        val info: @Composable () -> Unit = { TrackCardInfo(track, state.error, layout.infoHeight.dp, layout.compactInfo, onOpenPage) }
+        val info: @Composable () -> Unit = { TrackCardInfo(track, state.error, layout.infoHeight.dp, layout.compactInfo, replaced, onOpenPage) }
         val actions: @Composable () -> Unit = {
-            CardActions(track, state, app, layout.actionSlots, layout.volume == CardVolume.Popup,
+            if (simpleActions) FeedbackRow(track, app) else CardActions(track, state, app, layout.actionSlots, layout.volume == CardVolume.Popup,
                 showTrackMenu = layout.cover < 48f, modifier = if (layout.actionsOnInfo) Modifier.width(48.dp) else Modifier.fillMaxWidth()) { showVolume = true }
         }
         val footer: @Composable () -> Unit = {
             PlaybackFooter(state, app.player, layout.seekHeight.dp, layout.compactSeek, layout.transportHeight.dp,
-                layout.footer, layout.rightWidth, volume = if (layout.volume == CardVolume.Inline) volume else null)
+                layout.footer, layout.rightWidth, volume = if (layout.volume == CardVolume.Inline) volume else null, modes = simpleActions)
         }
         if (layout.horizontal) {
+            val wide = layout.width >= 680f && !layout.actionsOnInfo && !layout.actionsOnLeft &&
+                maxHeight.value >= layout.rightUsed + layout.infoHeight + layout.gap
             Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.width(layout.leftWidth.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(layout.gap.dp, Alignment.CenterVertically)) {
                     artwork()
-                    if (layout.actionsOnInfo) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { info() }; actions()
-                    } else { info(); if (layout.actionsOnLeft) actions() }
+                    if (!wide) {
+                        if (layout.actionsOnInfo) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) { info() }; actions()
+                        } else { info(); if (layout.actionsOnLeft) actions() }
+                    }
                 }
                 Spacer(Modifier.width((layout.width - layout.leftWidth - layout.rightWidth).coerceAtLeast(0f).dp))
                 Column(Modifier.width(layout.rightWidth.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(layout.gap.dp, Alignment.CenterVertically)) {
+                    if (wide) info()
+                    footer()
                     if (!layout.actionsOnLeft) actions()
                     if (layout.volume == CardVolume.Separate) MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false)
-                    footer()
                 }
             }
         } else {
-            Column(Modifier.width(layout.width.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
+            val stageWidth = if (layout.cover >= 312f) layout.cover else layout.width
+            Column(Modifier.width(stageWidth.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(layout.gap.dp, Alignment.CenterVertically)) {
                 artwork()
                 if (layout.actionsOnInfo) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { info() }; actions()
-                } else { info(); actions() }
-                if (layout.volume == CardVolume.Separate) MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false)
+                } else info()
                 footer()
+                if (!layout.actionsOnInfo) actions()
+                if (layout.volume == CardVolume.Separate) MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false)
             }
         }
         if (showVolume) AlertDialog(onDismissRequest = { showVolume = false }, title = { Text("Громкость") },
@@ -208,7 +221,7 @@ private fun RoundedCover(track: Track, state: PlayerState, app: App, open: Boole
         } finally { app.levels.wanted = false }
     }
     val inset = minOf(5.dp, side / 5)
-    val corner = ((side - inset * 2) * .2f).coerceIn(0.dp, 90.dp)
+    val corner = ((side - inset * 2) * .065f).coerceIn(0.dp, 26.dp)
     val imageSide = side - inset * 2
     val decodeSide = fullArtworkSide(with(LocalDensity.current) { imageSide.roundToPx() })
     val frame = remember { Path() }
@@ -221,10 +234,10 @@ private fun RoundedCover(track: Track, state: PlayerState, app: App, open: Boole
         Canvas(Modifier.fillMaxSize()) {
             val outer = size.minDimension
             if (outer < 2f) return@Canvas
-            val stroke = min(outer / 8f, (1.7.dp.toPx() + beat.value * .8.dp.toPx())).coerceAtLeast(1f)
+            val stroke = min(outer / 8f, (1.dp.toPx() + beat.value * .4.dp.toPx())).coerceAtLeast(1f)
             val pad = stroke / 2f
             val sidePx = (outer - 2f * pad).coerceAtLeast(1f)
-            val radius = min(sidePx * .2f, 90.dp.toPx())
+            val radius = min(sidePx * .065f, 26.dp.toPx())
             drawRoundRect(colors.onSurface.copy(alpha = .20f + .10f * beat.value), Offset(pad,pad), Size(sidePx,sidePx),
                 CornerRadius(radius, radius), style = Stroke(stroke))
             if (moving) {
@@ -278,7 +291,7 @@ private fun FullTrackArtwork(track: Track, decodeSide: Int, placeholderSize: Dp)
 }
 
 @Composable
-private fun TrackCardInfo(track: Track, error: String, height: Dp, compact: Boolean, onOpenPage: (String) -> Unit) {
+private fun TrackCardInfo(track: Track, error: String, height: Dp, compact: Boolean, replaced: Boolean, onOpenPage: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     var artistsOpen by remember(track.id) { mutableStateOf(false) }
     val displayArtist = error.ifEmpty { track.artists }
@@ -290,20 +303,36 @@ private fun TrackCardInfo(track: Track, error: String, height: Dp, compact: Bool
         else if (hasAlbum) onOpenPage("album:${track.albumId}")
     }
     Box(Modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
-        Column(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
+        Column(Modifier.fillMaxSize().padding(horizontal = 5.dp).clip(RoundedCornerShape(4.dp))
             .combinedClickable(enabled = hasArtist || hasAlbum, onClickLabel = if (hasArtist) "Открыть исполнителя" else "Открыть альбом",
                 onClick = ::openArtist, onLongClickLabel = "Открыть альбом", onLongClick = if (hasAlbum) ({ onOpenPage("album:${track.albumId}") }) else null),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            horizontalAlignment = Alignment.Start, verticalArrangement = Arrangement.Center) {
             Text(if (compact && displayArtist.isNotEmpty()) "${track.title} · $displayArtist" else track.title,
                 Modifier.fillMaxWidth(), style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge.copy(fontSize = 28.sp, lineHeight = 32.sp),
-                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Start)
             if (!compact) Text(displayArtist, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 22.sp),
-                color = if (error.isEmpty()) colors.onSurfaceVariant else colors.error, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                color = if (error.isEmpty()) colors.onSurfaceVariant else colors.error, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Start)
+            if (replaced && !compact) Text("Заменено", Modifier.clip(CircleShape)
+                .background(colors.onSurface.copy(alpha = .12f)).padding(horizontal = 8.dp, vertical = 1.dp),
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurface, maxLines = 1)
         }
         DropdownMenu(expanded = artistsOpen, onDismissRequest = { artistsOpen = false }) {
             track.artistRefs.forEach { artist -> DropdownMenuItem(text = { Text(artist.name) },
                 onClick = { artistsOpen = false; onOpenPage("artist:${artist.id}") }) }
         }
+    }
+}
+
+/** Offline and playlist actions remain available through the cover's track menu. */
+@Composable
+internal fun FeedbackRow(track: Track, app: App) {
+    val likedIds by app.library.likedIds.collectAsStateWithLifecycle()
+    Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+        LikeButton(track, app.library, Modifier.size(48.dp).semantics {
+            contentDescription = if (track.id in likedIds) "Убрать отметку Мне нравится" else "Мне нравится"
+        }, size = 26.dp)
+        IconButton(onClick = { app.library.dislike(track); app.player.next() }, modifier = Modifier.size(48.dp)
+            .semantics { contentDescription = "Не рекомендовать" }) { Symbol("thumb_down", size = 26.dp) }
     }
 }
 
@@ -381,7 +410,7 @@ internal fun CompactPlaybackFooter(state: PlayerState, player: PlayerConnection,
         val seek = if (short) 48f else normalSeek
         val transport = if (short) 48f else 56f
         PlaybackFooter(state, player, seek.dp, short, transport.dp,
-            footerSpacing(maxHeight.value, seek, transport), maxWidth.value, extra = extra)
+            footerSpacing(maxHeight.value, seek, transport), maxWidth.value, extra = extra, modes = expandedTransport(maxWidth.value - 2f * footerHorizontalInset(maxWidth.value, extra != null), extra != null))
     }
 }
 
@@ -389,13 +418,13 @@ internal fun CompactPlaybackFooter(state: PlayerState, player: PlayerConnection,
 @Composable
 private fun PlaybackFooter(
     state: PlayerState, player: PlayerConnection, seekHeight: Dp, compact: Boolean, transportHeight: Dp,
-    spacing: FooterSpacing, width: Float, volume: MediaVolume? = null, extra: (@Composable () -> Unit)? = null,
+    spacing: FooterSpacing, width: Float, volume: MediaVolume? = null, modes: Boolean = false, extra: (@Composable () -> Unit)? = null,
 ) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
+    Column(Modifier.fillMaxWidth()
         .padding(horizontal = footerHorizontalInset(width, extra != null).dp, vertical = spacing.vertical.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(spacing.gap.dp)) {
         CardSeek(state, player, seekHeight, compact)
-        CardTransport(state, player, transportHeight, volume, extra)
+        CardTransport(state, player, transportHeight, volume, modes, extra)
     }
 }
 
@@ -415,7 +444,7 @@ private fun CardSeek(state: PlayerState, player: PlayerConnection, height: Dp, c
                 contentDescription = "Перемотка, ${formatTime(shown)} из ${formatTime(state.durationMs)}"
                 progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
                 if (state.durationMs > 0) setProgress { value -> player.seekTo((value.coerceIn(0f,1f) * state.durationMs).toLong(), state.attemptIdentity, state.index) }
-            }, thickness = 4.dp, amplitude = 2.6.dp, wavelength = 19.6.dp, phaseSpeed = 5f, showCursor = true,
+            }, thickness = 2.dp, amplitude = 2.dp, wavelength = 58.dp, phaseSpeed = 3f, showCursor = true, cursorRadius = 4.5.dp,
             onDrag = { drag = it }, onSeek = if (state.durationMs > 0) ({ f -> player.seekTo((f * state.durationMs).toLong(), state.attemptIdentity, state.index) }) else null,
             seekKey = state.attemptIdentity to state.index)
     }
@@ -436,7 +465,7 @@ private fun CardSeek(state: PlayerState, player: PlayerConnection, height: Dp, c
 }
 
 @Composable
-private fun CardTransport(state: PlayerState, player: PlayerConnection, height: Dp, volume: MediaVolume?, extra: (@Composable () -> Unit)? = null) {
+private fun CardTransport(state: PlayerState, player: PlayerConnection, height: Dp, volume: MediaVolume?, modes: Boolean, extra: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val buttons: @Composable (Modifier) -> Unit = { modifier ->
         BoxWithConstraints(modifier.height(height)) {
@@ -445,15 +474,24 @@ private fun CardTransport(state: PlayerState, player: PlayerConnection, height: 
                 val skip: @Composable (Boolean, () -> Unit) -> Unit = { next, action ->
                     val enabled = !next || state.hasNext
                     IconButton(action, Modifier.size(48.dp).semantics { contentDescription = if (next) "Следующий трек" else "Предыдущий трек" }, enabled = enabled) {
-                        Box(Modifier.size(minOf(44.dp, playSize - 12.dp)).clip(CircleShape).background(colors.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(minOf(44.dp, playSize - 12.dp)), contentAlignment = Alignment.Center) {
                             Symbol(if (next) "skip_next" else "skip_previous", size = 30.dp, filled = true,
                                 tint = if (enabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = .45f))
                         }
                     }
                 }
+                if (modes) IconButton(onClick = player::toggleShuffle, enabled = !state.wave, modifier = Modifier.size(48.dp)
+                    .semantics { contentDescription = "Перемешать"; stateDescription = if (state.shuffle) "Включено" else "Выключено" }) {
+                    Symbol("shuffle", tint = if (state.wave) colors.onSurface.copy(alpha = .38f) else if (state.shuffle) colors.primary else colors.onSurface)
+                }
                 skip(false, player::previous)
                 RoundPlayButton(state.playing, player::togglePlay, size = playSize, visualSize = playSize - 8.dp)
                 skip(true, player::next)
+                if (modes) IconButton(onClick = player::cycleRepeat, modifier = Modifier.size(48.dp).semantics {
+                    contentDescription = "Повтор"; stateDescription = when (state.repeat) {
+                        Player.REPEAT_MODE_ONE -> "Один трек"; Player.REPEAT_MODE_ALL -> "Вся очередь"; else -> "Выключено"
+                    }
+                }) { Symbol(if (state.repeat == Player.REPEAT_MODE_ONE) "repeat_one" else "repeat", tint = if (state.repeat == Player.REPEAT_MODE_OFF) colors.onSurface else colors.primary) }
                 extra?.invoke()
             }
         }
@@ -496,7 +534,17 @@ private fun MediaVolumeSlider(volume: MediaVolume, modifier: Modifier = Modifier
         Slider(state = slider, onValueChange = { dragged = it; volume.set(it.roundToInt()) },
             onValueChangeFinished = { dragged = null }, enabled = volume.enabled,
             modifier = Modifier.weight(1f).semantics { contentDescription = "Громкость"; stateDescription = "$percent процентов" },
-            thumb = { Box(Modifier.size(18.dp).background(
+            track = {
+                val ink = MaterialTheme.colorScheme.primary
+                val rail = MaterialTheme.colorScheme.onSurface.copy(alpha = .18f)
+                val fraction = ((slider.value - volume.min) / (volume.max - volume.min)).coerceIn(0f, 1f)
+                Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                    val y = size.height / 2f
+                    drawLine(rail, Offset(0f, y), Offset(size.width, y), size.height, StrokeCap.Round)
+                    if (fraction > 0) drawLine(ink, Offset(0f, y), Offset(size.width * fraction, y), size.height, StrokeCap.Round)
+                }
+            },
+            thumb = { Box(Modifier.size(12.dp).background(
                 if (volume.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f),
                 CircleShape)) })
         if (!compact) Text("$percent%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)

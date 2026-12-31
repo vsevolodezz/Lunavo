@@ -19,6 +19,21 @@ app=main/'App.kt';t=app.read_text();begin=t.index('    override fun onCreate() {
     }
 
 '''+t[end:];old='ImageLoader.Builder(context).crossfade(true).build()';assert t.count(old)==1;t=t.replace(old,'ImageLoader.Builder(context).components { add(ArtworkFixtureFetcher.Factory()) }.crossfade(false).build()');app.write_text(t)
+# Only the disposable QA copy can return these fixtures. The INTERNET permission is absent.
+lyrics=main/'lyrics/LyricsStore.kt';t=lyrics.read_text();marker='        if (track.id != query.trackId || current == query && !force) return';assert t.count(marker)==1
+t=t.replace(marker,marker+"""
+        if (track.id == "synthetic-sync" || track.id == "synthetic-plain") {
+            val rows = listOf("Первая тестовая строка", "Проверка второго ряда", "Спокойное начертание", "Длинная тестовая строка для проверки корректного переноса",
+                "Строка для прокрутки", "Продолжение примера", "Строка перед краем", "Восьмая строка", "Девятая строка", "Конец примера")
+            val result = if (track.id == "synthetic-plain") Lyrics(source = "QA", kind = "plain", plainText = rows.joinToString("\\n"))
+                else Lyrics(source = "QA", kind = "line", lines = rows.mapIndexed { i, text ->
+                    val t = i * 5f
+                    LyricLine(t, t + 5f, listOf(LyricWord(text, t, t + 5f)))
+                })
+            _state.value = LyricsState.Found(query, result)
+            return
+        }
+""");lyrics.write_text(t)
 (main/'ArtworkQaActivity.kt').write_text('''package app.lunavo.android
 
 import android.graphics.Bitmap
@@ -66,10 +81,11 @@ class ArtworkQaActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as App
-        val track = Track(id = "synthetic", title = "Синтетическая обложка", artists = "Проверка качества", coverUri = "fixture.invalid/art/247x247", durationMs = 217000L)
+        val mode = intent.getStringExtra("fixture").orEmpty().takeIf { it == "sync" || it == "plain" }.orEmpty()
+        val track = Track(id = "synthetic" + if (mode.isEmpty()) "" else "-$mode", title = "Синтетическая обложка", artists = "Проверка качества", coverUri = "fixture.invalid/art/247x247", durationMs = 217000L)
         val state = PlayerState(track = track, durationMs = track.durationMs, playing = false, hasPrevious = true, hasNext = true, attemptIdentity = "visual-only")
         setContent {
-            var tab by remember { mutableStateOf("") }
+            var tab by remember { mutableStateOf(if (mode.isEmpty()) "" else "lyrics") }
             LunavoTheme("", true, app.settings, 1) {
                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
                     NowPlaying(true, Offset.Zero, state, app, 1, tab, { tab = it }, {}, {})

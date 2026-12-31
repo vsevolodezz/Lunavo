@@ -1,9 +1,6 @@
 package app.lunavo.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.EaseInOut
-import androidx.compose.animation.core.EaseOutCubic
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -19,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,18 +38,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -64,10 +59,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,12 +80,10 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 
 /**
  * Синхронный текст играющего трека с заливкой по словам (перенос LyricsView.qml). Активная строка
- * держится в верхней трети; при смене строки текст едет каскадом: строки ниже трогаются чуть позже.
- * Неактивные строки приглушены и размыты, паузы — три фигуры. Нажатие на строку — перемотка к ней.
+ * держится в верхней трети. Неактивные строки компактны и читаемы, паузы — три фигуры. Нажатие на строку — перемотка к ней.
  * Пока текст листают руками, автопрокрутка ждёт.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -136,11 +129,14 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
                     if (lyrics.lines.isNotEmpty()) SyncedLyrics(lyrics, app.player, playing, attempt, playerState.index)
                     else {
                         val plainLines = remember(lyrics) { lyrics.plainText.lines() }
-                        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 24.dp)) {
+                        LazyColumn(Modifier.fillMaxSize().lyricsEdge(), contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp)) {
                             itemsIndexed(plainLines) { _, line ->
-                                Text(line, Modifier.fillMaxWidth().padding(8.dp), style = MaterialTheme.typography.bodyLarge)
+                                Text(line, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 7.dp),
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 20.sp, lineHeight = 27.sp),
+                                    color = MaterialTheme.colorScheme.onSurface)
                             }
                             lyrics.credit?.let { credit -> item { LyricsCredits(credit) } }
+                            if (lyrics.source == "Kugou") item { LyricsLink("Kugou · Better Lyrics", "https://docs.betterlyrics.org/docs/providers") }
                         }
                     }
                 }
@@ -181,20 +177,9 @@ private fun SyncedLyrics(lyrics: Lyrics, player: PlayerConnection, playing: Bool
             position = if (abs(error) > 0.3f) predicted + error else max(position, predicted + error * 0.06f)
         }
     }
-    val active by remember(lines) {
-        derivedStateOf { lines.indexOfLast { it.start <= position + LEAD }.coerceAtLeast(0) }
+    val active by remember(lines, playing) {
+        derivedStateOf { focusLyricIndex(lines.size, position, playing) { lines[it].start } }
     }
-    // Место строки среди видимых: паузы в счёт не идут (они свёрнуты), иначе в тексте, где пауза после
-    // каждой строки, размытие и приглушение нарастали бы вдвое быстрее. Строка k — 2k, пауза перед ней — 2k − 1.
-    val places = remember(lines) {
-        var texts = 0
-        IntArray(lines.size) { if (lines[it].gap) 2 * texts - 1 else 2 * texts++ }
-    }
-
-    // Прокрутка: список сразу встаёт в цель, а каждая строка получает компенсирующий сдвиг,
-    // который уходит в ноль со своей задержкой
-    val cascade = remember { Cascade() }
-    LaunchedEffect(cascade) { cascade.run() }
     val dragged by listState.interactionSource.collectIsDraggedAsState()
     var holdUntil by remember { mutableLongStateOf(0L) }
     LaunchedEffect(dragged) { if (dragged) holdUntil = Long.MAX_VALUE else if (holdUntil != 0L) holdUntil = System.currentTimeMillis() + HOLD_MS }
@@ -202,43 +187,28 @@ private fun SyncedLyrics(lyrics: Lyrics, player: PlayerConnection, playing: Bool
         val wait = holdUntil - System.currentTimeMillis()
         if (wait > HOLD_MS) return@LaunchedEffect // текст держат пальцем
         if (wait > 0) delay(wait)
-        fun top() = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == active }?.offset
-        val before = top()
-        listState.scrollToItem(active, scrollOffset = -(listState.layoutInfo.viewportSize.height * ANCHOR).toInt())
-        val after = top()
-        if (before != null && after != null && before != after) cascade.push((before - after).toFloat(), active)
+        if (active < 0) { listState.scrollToItem(0); return@LaunchedEffect }
+        // At the start follow from the top; only scroll when enough preceding text exists.
+        val viewport = listState.layoutInfo.viewportSize.height
+        if (active == 0) listState.animateScrollToItem(0)
+        else listState.animateScrollToItem(active, scrollOffset = -(viewport * ANCHOR).toInt())
     }
 
     LazyColumn(
         state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            // края списка тают: слой рисуется отдельно и умножается на вертикальную маску
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                drawRect(
-                    Brush.verticalGradient(0f to Color.Transparent, 0.16f to Color.Black, 0.82f to Color.Black, 1f to Color.Transparent),
-                    blendMode = BlendMode.DstIn,
-                )
-            },
-        contentPadding = PaddingValues(top = 48.dp, bottom = 260.dp),
+        modifier = Modifier.fillMaxSize().lyricsEdge(),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp),
     ) {
         itemsIndexed(lines) { index, line ->
-            // каскад: строки ниже активной трогаются позже
-            val moved = Modifier.graphicsLayer { translationY = cascade.shift(index) }
-            // строка заливается, пока активна, и доливается, даже если следующая уже началась
-            val filling by remember(line, index) { derivedStateOf { index == active || (index == active - 1 && position < line.end) } }
             if (line.gap) {
-                Gap(line, isActive = index == active, position = { position }, modifier = moved)
+                Gap(line, isActive = index == active, position = { position }, modifier = Modifier)
             } else {
                 Line(
                     line = line,
-                    distance = (abs(places[index] - places[active]) + 1) / 2,
-                    filling = filling,
+                    filling = index == active,
                     position = { position },
                     onClick = { player.seekTo((line.start * 1000).toLong(), expectedAttempt, expectedIndex) },
-                    modifier = moved,
+                    modifier = Modifier,
                 )
             }
         }
@@ -266,29 +236,34 @@ private fun LyricsLink(label: String, url: String) {
     }) { Text(label) }
 }
 
-/**
- * Строка текста. Заливаемая — яркая слева от «фронта» и приглушённая справа, с мягкой границей: фронт
- * идёт по словам в такт. Остальные тем бледнее и размытее, чем дальше от активной.
- */
+/** Fade the last few pixels, not the first visible lyric or the entire final line. */
+private fun Modifier.lyricsEdge(): Modifier = graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent),
+            startY = (size.height - 16.dp.toPx()).coerceAtLeast(0f), endY = size.height.coerceAtLeast(1f)),
+            blendMode = BlendMode.DstIn)
+    }
+
 @Composable
-private fun Line(line: LyricLine, distance: Int, filling: Boolean, position: () -> Float, onClick: () -> Unit, modifier: Modifier) {
-    val color = MaterialTheme.colorScheme.onSurface
+private fun Line(line: LyricLine, filling: Boolean, position: () -> Float, onClick: () -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val color = colors.onSurface
     val text = remember(line) { line.words.joinToString("") { it.text } }
-    val fade by animateFloatAsState(
-        if (filling) 1f else max(0.22f, DIM * (1f - 0.1f * max(0, distance - 1))), tween(380, easing = EaseOutCubic), label = "fade",
-    )
-    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    // дальние строки размыты не сильнее шестой: раньше с восьмой размытие пропадало вовсе, и под размытыми
-    // строками оказывались резкие
-    val blur = if (filling) 0.dp else 6.dp * (0.12f + 0.11f * (distance - 1).coerceIn(0, 5))
+    var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
     Text(
         text,
         modifier
-            .fillMaxWidth()
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 8.dp)
-            .then(if (blur > 0.dp) Modifier.blur(blur, BlurredEdgeTreatment.Unbounded) else Modifier)
-            .graphicsLayer { alpha = fade }
+            .fillMaxWidth().heightIn(min = 48.dp)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick,
+                onClickLabel = "Перейти к строке")
+            .semantics { selected = filling }
+            .padding(vertical = 6.dp)
+            .drawBehind {
+                if (filling) drawRoundRect(colors.primary, Offset(1.dp.toPx(), 2.dp.toPx()),
+                    Size(3.dp.toPx(), (size.height - 4.dp.toPx()).coerceAtLeast(0f)), CornerRadius(1.5.dp.toPx()))
+            }
+            .padding(start = 13.dp, end = 3.dp)
             .drawWithContent {
                 drawContent()
                 val measured = layout
@@ -355,9 +330,10 @@ private fun Line(line: LyricLine, distance: Int, filling: Boolean, position: () 
                 )
                 drawContext.canvas.restore()
             },
-        style = LINE_STYLE.merge(MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 26.sp, lineHeight = 32.sp)),
+        style = if (filling) MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 28.sp, lineHeight = 33.sp)
+            else MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal, fontSize = 20.sp, lineHeight = 27.sp),
         // у заливаемой строки приглушение неспетого — в самом цвете, поверх рисуется яркий слой
-        color = if (filling) color.copy(alpha = DIM) else color,
+        color = if (filling) colors.primary.copy(alpha = .92f) else colors.onSurfaceVariant,
         onTextLayout = { layout = it },
     )
 }
@@ -393,50 +369,9 @@ private fun Gap(line: LyricLine, isActive: Boolean, position: () -> Float, modif
     }
 }
 
-/**
- * Каскадная прокрутка. Каждый сдвиг списка запоминается с моментом и номером активной строки, а строка
- * считает своё смещение из этих записей. Строка, которая появилась в списке уже после сдвига (въехала
- * снизу), получает то же смещение, что и соседи: раньше она вставала сразу на место, и соседняя строка,
- * ещё не доехавшая, рисовалась поверх неё.
- */
-private class Cascade {
-    private class Move(val at: Long, val dy: Float, val active: Int)
-
-    private val moves = mutableStateListOf<Move>()
-    private var now by mutableLongStateOf(System.nanoTime())
-
-    fun push(dy: Float, active: Int) {
-        moves += Move(System.nanoTime(), dy, active)
-    }
-
-    /** Смещение строки [index] в этот кадр: сумма ещё не отыгранных сдвигов. */
-    fun shift(index: Int): Float {
-        var sum = 0f
-        for (move in moves) {
-            val delay = (index - move.active + 1).coerceIn(0, 7) * STAGGER_MS
-            val t = ((now - move.at) / 1e6f - delay) / SCROLL_MS
-            sum += move.dy * (1f - EaseInOut.transform(t.coerceIn(0f, 1f)))
-        }
-        return sum
-    }
-
-    /** Ведёт время, пока есть неотыгранные сдвиги. */
-    suspend fun run() {
-        snapshotFlow { moves.isNotEmpty() }.collectLatest { busy ->
-            while (busy && moves.isNotEmpty()) {
-                now = withFrameNanos { it }
-                moves.removeAll { (now - it.at) / 1e6f > SCROLL_MS + 7 * STAGGER_MS }
-            }
-        }
-    }
-}
-
 private val GAP_SHAPES = listOf(Shapes.Cookie4, Shapes.Clover4, Shapes.Cookie6)
-private val LINE_STYLE = TextStyle()
 private val FEATHER = 6.dp          // полуширина мягкой границы заливки
-private const val LEAD = 0.25f      // строка становится текущей (и начинает ехать) чуть раньше, чем её поют
 private const val ANCHOR = 0.3f     // где держится активная строка, доля высоты
 private const val DIM = 0.35f       // ещё не спетое
 private const val SCROLL_MS = 700
-private const val STAGGER_MS = 45L
 private const val HOLD_MS = 3000L   // сколько автопрокрутка ждёт после ручной

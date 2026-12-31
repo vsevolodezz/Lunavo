@@ -28,4 +28,27 @@ class LunavoParityTest {
             assertTrue(l.heightUsed <= 682f)
         }
     }
+
+    @Test fun focusWaitsForIntroAndNeverAdvancesEarlyWhenPaused() {
+        val starts = listOf(4f, 9f, 17f)
+        fun active(t: Float, playing: Boolean) = focusLyricIndex(starts.size, t, playing, starts::get)
+        assertEquals(-1, focusLyricIndex(0, 0f, true) { error("empty") })
+        assertEquals(-1, active(0f, true))
+        assertEquals(0, active(3.8f, true))
+        assertEquals(0, active(8.9f, false))
+        assertEquals(1, active(8.9f, true))
+        assertEquals(2, active(20f, false))
+    }
+
+    @Test fun fullTransportAndReplacementKeepTargetsInsideTheStage() {
+        assertFalse(expandedTransport(260f))
+        assertTrue(expandedTransport(264f))
+        assertFalse(expandedTransport(300f, hasExtra = true))
+        for (fs in listOf(1f, 1.5f, 2f)) for ((w,h) in listOf(304f to 380f, 390f to 704f, 900f to 520f)) {
+            val ordinary = nowCardLayout(w,h,fs)
+            val replaced = nowCardLayout(w,h,fs,replacement = true)
+            assertTrue(replaced.heightUsed <= h + .01f)
+            if (!ordinary.compactInfo && !replaced.compactInfo) assertTrue(replaced.infoHeight >= ordinary.infoHeight + 20f * fs)
+        }
+    }
 }

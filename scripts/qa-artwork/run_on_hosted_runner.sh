@@ -36,3 +36,19 @@ sleep 6
 printf 'Synthetic screenshot at %s\n' "$WORK/artwork-qa.png"
 python3 "$QA/check_screenshot.py" "$WORK/artwork-qa.png"
 if [[ -n "${ARTWORK_QA_OUTPUT:-}" ]];then mkdir -p "$(dirname "$ARTWORK_QA_OUTPUT")"; cp "$WORK/artwork-qa.png" "$ARTWORK_QA_OUTPUT";fi
+
+# Validate the actual lyrics view in both display modes, using a local source and no audio.
+for mode in sync plain; do
+  "${A[@]}" shell am force-stop app.lunavo.android.artworkqa
+  "${A[@]}" shell am start -W -n app.lunavo.android.artworkqa/app.lunavo.android.ArtworkQaActivity --es fixture "$mode"
+  found=no
+  for i in $(seq 1 12); do
+    "${A[@]}" shell uiautomator dump /sdcard/lunavo-qa.xml >/dev/null
+    "${A[@]}" shell cat /sdcard/lunavo-qa.xml > "$WORK/$mode.xml"
+    if grep -Fq 'Первая тестовая строка' "$WORK/$mode.xml"; then found=yes; break; fi
+    sleep 1
+  done
+  [[ $found == yes ]] || { echo "Native $mode lyrics did not load"; exit 1; }
+  "${A[@]}" exec-out screencap -p > "$WORK/$mode.png"
+  if [[ -n "${ARTWORK_QA_OUTPUT:-}" ]];then cp "$WORK/$mode.png" "${ARTWORK_QA_OUTPUT%.png}-$mode.png";fi
+done

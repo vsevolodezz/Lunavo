@@ -57,11 +57,11 @@ internal const val FOOTER_COMFORT_SPACE = 20f
 
 /** Never impose a minimum artwork size over measured constraints. Extra space goes to artwork,
  * not touch targets; compact layouts move less common controls into a menu rather than clip them. */
-internal fun nowCardLayout(width: Float, height: Float, fontScale: Float = 1f): NowCardLayout {
+internal fun nowCardLayout(width: Float, height: Float, fontScale: Float = 1f, replacement: Boolean = false): NowCardLayout {
     val w = width.coerceAtLeast(1f)
     val h = height.coerceAtLeast(0f)
     val fs = fontScale.coerceAtLeast(1f)
-    val normalInfo = max(54f, 54f * fs)
+    val normalInfo = (if (replacement) 80f else 58f) * fs
     val shortInfo = max(48f, 28f * fs + 8f)
     val horizontal = (w >= 420f && (h < 380f || w > h * 1.35f)) || (w >= 300f && h < 220f) || (w >= 224f && h < shortInfo + 96f)
     var info = normalInfo
@@ -127,3 +127,19 @@ internal fun homeFeedbackInset(fontScale: Float, playing: Boolean, expanded: Boo
 }
 internal fun queueScrollStart(index: Int, count: Int, heading: Boolean): Int =
     if (count <= 0 || index <= 0) 0 else (index - 1).coerceIn(0, count - 1) + if (heading) 1 else 0
+
+/** A full transport needs two 48dp mode buttons in addition to the three playback targets. */
+internal fun expandedTransport(width: Float, hasExtra: Boolean = false): Boolean =
+    width >= (if (hasExtra) 312f else 264f)
+
+/** No active row during a long intro. Anticipate a sung row only while playing, never on a paused seek. */
+internal inline fun focusLyricIndex(count: Int, seconds: Float, playing: Boolean, startAt: (Int) -> Float): Int {
+    val now = seconds + if (playing) .25f else 0f
+    var lo = 0
+    var hi = count
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (startAt(mid) <= now) lo = mid + 1 else hi = mid
+    }
+    return lo - 1
+}

@@ -40,7 +40,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -73,12 +78,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -333,35 +336,41 @@ fun NowPlaying(
         val drift by settings.nowPlayingDrift.flow.collectAsStateWithLifecycle()
         // Фон: размытая обложка + вуаль цвета темы
         CoverBackdrop(mode, blur, drift, running = open && state.playing, modifier = Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().background(colors.surface.copy(alpha = if (theme.dark) 0.62f else 0.55f)))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+            colors.surface.copy(alpha = if (theme.dark) .78f else .72f),
+            colors.surface.copy(alpha = if (theme.dark) .95f else .92f),
+        ))))
 
         val shift = with(LocalDensity.current) { 80.dp.roundToPx() }
         val fontScale = LocalDensity.current.fontScale
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
             val padding = if (maxWidth < 340.dp) 8.dp else if (maxWidth > 600.dp) 24.dp else 16.dp
-            val narrow = maxWidth - padding * 2 < 300.dp || fontScale > 1.3f
+            val headerWidth = maxWidth - padding * 2
+            val narrow = headerWidth < 300.dp || fontScale > 1.3f
             Column(Modifier.fillMaxSize().padding(horizontal = padding), horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalIconButton(onClick = onClose, modifier = Modifier.size(48.dp).semantics { contentDescription = "Свернуть плеер" }) {
-                        Symbol("keyboard_arrow_down")
-                    }
-                    Spacer(Modifier.weight(1f))
-                    PillChoices(listOf("lyrics" to "Текст", "queue" to if (narrow) "Далее" else "Очередь"), tab,
-                        { chosen -> onTab(if (tab == chosen) "" else chosen) }, columns = 2,
-                        modifier = Modifier.width(if (narrow) 160.dp else 208.dp),
-                        labelContent = { key, title, tint ->
-                            val lyrics = key == "lyrics"
-                            Row(
-                                if (lyrics) Modifier.clearAndSetSemantics { contentDescription = "Текст песни" } else Modifier,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (lyrics) Symbol("lyrics", size = 22.dp, tint = tint)
-                                if (!lyrics || !narrow) Text(title, style = MaterialTheme.typography.labelLarge,
-                                    color = tint, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Box(Modifier.fillMaxWidth().height(52.dp)) {
+                    IconButton(onClick = onClose, modifier = Modifier.align(Alignment.CenterStart).size(48.dp)
+                        .semantics { contentDescription = "Свернуть плеер" }) { Symbol("keyboard_arrow_down", size = 28.dp) }
+                    val segmentWidth = minOf(if (narrow) 160.dp else 208.dp, headerWidth - 52.dp)
+                    Row(Modifier.align(if (segmentWidth + 96.dp <= headerWidth) Alignment.Center else Alignment.CenterEnd)
+                        .width(segmentWidth.coerceAtLeast(0.dp)).height(48.dp).clip(RoundedCornerShape(14.dp))
+                        .background(colors.surfaceContainer.copy(alpha = .8f)).selectableGroup().padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        for ((key, label) in listOf("lyrics" to "Текст", "queue" to "Очередь")) {
+                            val selected = tab == key
+                            Row(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(12.dp))
+                                .then(if (selected) Modifier.background(colors.onSurface.copy(alpha = .12f)) else Modifier)
+                                .selectable(selected, role = Role.Tab, onClick = { onTab(if (selected) "" else key) })
+                                .semantics { contentDescription = if (key == "lyrics") "Текст песни" else label },
+                                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                                if (key == "lyrics" || narrow) Symbol(if (key == "lyrics") "lyrics" else "queue_music", size = 18.dp)
+                                if (!narrow) {
+                                    if (key == "lyrics") Spacer(Modifier.width(5.dp))
+                                    Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                        },
-                    )
+                        }
+                    }
                 }
                 // Общая анимация экрана и темы остаётся прежней.
                 AnimatedContent(
@@ -403,7 +412,7 @@ private fun SecondaryPane(tab: String, track: Track, state: PlayerState, app: Ap
                             Spacer(Modifier.width(10.dp))
                         }
                         Column(Modifier.weight(1f)) {
-                            Text(track.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(track.title, style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             ArtistLink(track, state.error, MaterialTheme.typography.bodyMedium, onOpenPage)
                         }
                         overflow()
@@ -431,6 +440,7 @@ private fun SecondaryPane(tab: String, track: Track, state: PlayerState, app: Ap
             Column(Modifier.fillMaxSize()) {
                 content(Modifier.weight(1f).fillMaxWidth(), header)
                 CompactPlaybackFooter(state, app.player, compact = bodyHeight < 300.dp, extra = if (header) null else overflow)
+                if (header && bodyHeight >= 428.dp && bodyWidth >= 264.dp) FeedbackRow(track, app)
             }
         }
     }
