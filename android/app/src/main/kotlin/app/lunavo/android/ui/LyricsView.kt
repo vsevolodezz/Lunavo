@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -48,18 +49,16 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -82,7 +81,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 /**
- * Синхронный текст играющего трека с заливкой по словам (перенос LyricsView.qml). Активная строка
+ * Синхронный текст играющего трека с подсветкой текущего слова. Активная строка
  * держится в верхней трети. Неактивные строки компактны и читаемы, паузы — три фигуры. Нажатие на строку — перемотка к ней.
  * Пока текст листают руками, автопрокрутка ждёт.
  */
@@ -251,9 +250,29 @@ private fun Modifier.lyricsEdge(): Modifier = graphicsLayer { compositingStrateg
 
 @Composable
 private fun Line(line: LyricLine, filling: Boolean, past: Boolean, ink: LyricsVisuals, position: () -> Float, onClick: () -> Unit, modifier: Modifier) {
-    val color = ink.sung
-    val text = remember(line) { line.words.joinToString("") { it.text } }
-    var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
+    val latestPosition by rememberUpdatedState(position)
+    val phases by remember(line, filling) {
+        derivedStateOf {
+            if (!filling) emptyList() else {
+                val now = latestPosition()
+                line.words.map { lyricWordPhase(now, it.start, it.end) }
+            }
+        }
+    }
+    val text = remember(line, filling, past, ink, phases) {
+        buildAnnotatedString {
+            line.words.forEachIndexed { index, word ->
+                val color = if (!filling) {
+                    if (past) ink.past else ink.upcoming
+                } else when (phases[index]) {
+                    LyricWordPhase.Completed -> ink.active
+                    LyricWordPhase.Current -> ink.currentWord
+                    LyricWordPhase.Upcoming -> ink.upcoming
+                }
+                withStyle(SpanStyle(color = color)) { append(word.text) }
+            }
+        }
+    }
     Text(
         text,
         modifier
@@ -266,77 +285,9 @@ private fun Line(line: LyricLine, filling: Boolean, past: Boolean, ink: LyricsVi
                 if (filling) drawRoundRect(ink.bar, Offset(1.dp.toPx(), 2.dp.toPx()),
                     Size(3.dp.toPx(), (size.height - 4.dp.toPx()).coerceAtLeast(0f)), CornerRadius(1.5.dp.toPx()))
             }
-            .padding(start = 13.dp, end = 3.dp)
-            .drawWithContent {
-                drawContent()
-                val measured = layout
-                if (!filling || measured == null) return@drawWithContent
-                // Звучащее слово и его готовность → где фронт заливки
-                val now = position()
-                val feather = FEATHER.toPx()
-                var offset = 0
-                var front = Float.NaN
-                var row = 0
-                var done = Float.NaN // где фронт остановился на предыдущем слове
-                var doneRow = -1     // и в какой строке набора
-                for (word in line.words) {
-                    if (word.start > now) break
-                    val first = offset
-                    val last = offset + word.text.trimEnd().length
-                    offset += word.text.length
-                    if (last <= first) continue
-                    val part = ((now - word.start) / (word.end - word.start).coerceAtLeast(0.05f)).coerceIn(0f, 1f)
-                    // Длинное слово («белым-белым-белым») может переноситься: фронт проходит его отрезок
-                    // в каждой строке набора по очереди, время делится по ширине отрезков
-                    val firstRow = measured.getLineForOffset(first)
-                    val lastRow = measured.getLineForOffset(last - 1)
-                    // Фронт мягкий, поэтому проходит отрезок с запасом на полуширину размытия: в конце слово
-                    // залито целиком. Начинает он не левее места, где закончил предыдущее слово, — назад не идёт.
-                    fun from(r: Int): Float {
-                        val left = (if (r == firstRow) measured.getHorizontalPosition(first, true) else measured.getLineLeft(r)) - feather
-                        return if (r == doneRow && !done.isNaN()) max(left, done) else left
-                    }
-                    fun to(r: Int): Float {
-                        val right = if (r == lastRow) measured.getHorizontalPosition(last, true) else measured.getLineRight(r)
-                        return max(right + feather, from(r))
-                    }
-                    var total = 0f
-                    for (r in firstRow..lastRow) total += to(r) - from(r)
-                    var left = total * part
-                    for (r in firstRow..lastRow) {
-                        val length = to(r) - from(r)
-                        row = r
-                        front = from(r) + minOf(left, length)
-                        if (left <= length) break
-                        left -= length
-                    }
-                    done = to(lastRow)
-                    doneRow = lastRow
-                }
-                if (front.isNaN()) return@drawWithContent
-                val top = measured.getLineTop(row)
-                val bottom = measured.getLineBottom(row)
-                // строки выше уже спеты целиком
-                if (row > 0) clipRect(bottom = top) { drawText(measured, color) }
-                drawContext.canvas.saveLayer(Rect(0f, top, size.width, bottom), Paint())
-                clipRect(top = top, bottom = bottom) { drawText(measured, color) }
-                drawRect(
-                    Brush.horizontalGradient(
-                        0f to Color.Black,
-                        1f to Color.Transparent,
-                        startX = front - feather,
-                        endX = front + feather,
-                    ),
-                    topLeft = Offset(0f, top),
-                    size = Size(size.width, bottom - top),
-                    blendMode = BlendMode.DstIn,
-                )
-                drawContext.canvas.restore()
-            },
+            .padding(start = 13.dp, end = 3.dp),
         style = if (filling) MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 28.sp, lineHeight = 33.sp)
             else MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal, fontSize = 20.sp, lineHeight = 27.sp),
-        color = if (filling) ink.active else if (past) ink.past else ink.upcoming,
-        onTextLayout = { layout = it },
     )
 }
 
@@ -372,7 +323,6 @@ private fun Gap(line: LyricLine, isActive: Boolean, position: () -> Float, modif
 }
 
 private val GAP_SHAPES = listOf(Shapes.Cookie4, Shapes.Clover4, Shapes.Cookie6)
-private val FEATHER = 6.dp          // полуширина мягкой границы заливки
 private const val ANCHOR = 0.3f     // где держится активная строка, доля высоты
 private const val DIM = 0.35f       // ещё не спетое
 private const val SCROLL_MS = 700

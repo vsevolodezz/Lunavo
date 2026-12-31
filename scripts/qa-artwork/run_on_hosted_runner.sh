@@ -42,10 +42,13 @@ for mode in sync plain; do
   "${A[@]}" shell am force-stop app.lunavo.android.artworkqa
   "${A[@]}" shell am start -W -n app.lunavo.android.artworkqa/app.lunavo.android.ArtworkQaActivity --es fixture "$mode"
   found=no
-  for i in $(seq 1 12); do
-    "${A[@]}" shell uiautomator dump /sdcard/lunavo-qa.xml >/dev/null
-    "${A[@]}" shell cat /sdcard/lunavo-qa.xml > "$WORK/$mode.xml"
-    if grep -Fq 'Первая тестовая строка' "$WORK/$mode.xml"; then found=yes; break; fi
+  for i in $(seq 1 20); do
+    # UiTestAutomationBridge may return a transient null root during entry animation.
+    # A unique path also rules out reading yesterday's or another scene's successful dump.
+    xml="/sdcard/lunavo-qa-$mode-$i.xml"
+    if "${A[@]}" shell uiautomator dump "$xml" >/dev/null 2>&1 &&
+       "${A[@]}" shell cat "$xml" > "$WORK/$mode.xml" &&
+       grep -Fq 'Первая тестовая строка' "$WORK/$mode.xml"; then found=yes; break; fi
     sleep 1
   done
   [[ $found == yes ]] || { echo "Native $mode lyrics did not load"; exit 1; }

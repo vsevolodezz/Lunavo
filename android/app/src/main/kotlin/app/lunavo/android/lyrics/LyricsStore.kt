@@ -86,7 +86,8 @@ class LyricsStore(
                 age in 0 until NOT_FOUND_TTL_MS) return LyricsResult(null, emptyList())
             // Expired/disabled/forced community entries are never served stale. A subsequent miss
             // (including a rights-holder takedown) must not leave the old text usable from disk.
-            if (cached.source == "Unison" || cached.source == "Kugou" || cached.credit != null) {
+            if ((cached.source != MISS_MARKER && !cached.hasText()) ||
+                cached.source == "Unison" || cached.source == "Kugou" || cached.credit != null) {
                 stop.check()
                 file.delete()
             }
@@ -98,7 +99,7 @@ class LyricsStore(
             if (query.mode == LyricsMode.Normal) runBlocking { api.lyricsLrc(track.id) } else null
         }
         stop.check()
-        val lyrics = found.lyrics?.let { result ->
+        val lyrics = found.lyrics?.takeIf { it.hasText() }?.let { result ->
             result.copy(
                 lines = if (result.lines.isEmpty()) result.lines else addGaps(result.lines),
                 cacheRecording = if (result.source == "Kugou" || result.source == "Unison") recording else "",

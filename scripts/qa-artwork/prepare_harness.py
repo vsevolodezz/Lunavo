@@ -28,7 +28,10 @@ t=t.replace(marker,marker+"""
             val result = if (track.id == "synthetic-plain") Lyrics(source = "QA", kind = "plain", plainText = rows.joinToString("\\n"))
                 else Lyrics(source = "QA", kind = "line", lines = rows.mapIndexed { i, text ->
                     val t = i * 5f
-                    LyricLine(t, t + 5f, listOf(LyricWord(text, t, t + 5f)))
+                    val parts = text.split(' ')
+                    val tokens = parts.mapIndexed { j, part -> if (j == parts.lastIndex) part else part + " " }
+                    val step = 5f / tokens.size
+                    LyricLine(t, t + 5f, tokens.mapIndexed { j, token -> LyricWord(token, t + step*j, t + step*(j+1)) })
                 })
             _state.value = LyricsState.Found(query, result)
             return
@@ -90,7 +93,7 @@ class ArtworkQaActivity : ComponentActivity() {
         enableEdgeToEdge()
         val app = application as App
         val mode = intent.getStringExtra("fixture").orEmpty().takeIf { it == "sync" || it == "plain" }.orEmpty()
-        fixturePositionMs = if (mode == "sync") 15000L else 0L
+        fixturePositionMs = if (mode == "sync") 17200L else 0L
         val track = Track(id = "synthetic" + if (mode.isEmpty()) "" else "-$mode", title = "Синтетическая обложка", artists = "Проверка качества", coverUri = "fixture.invalid/art/247x247", durationMs = 217000L)
         val state = PlayerState(track = track, durationMs = track.durationMs, playing = false, hasPrevious = true, hasNext = true, attemptIdentity = "visual-only")
         setContent {

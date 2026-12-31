@@ -17,10 +17,13 @@ class LyricsVisualsTest {
             val msg = "$variant dark=$dark seed=${seed.toString(16)}"
             assertTrue(msg, v.veil in (if (dark) .78f else .72f)..1f)
             assertTrue(msg, lyricContrast(v.active, worst) >= 8.0f)
-            assertTrue(msg, lyricContrast(v.sung, worst) >= 7.5f)
+            assertTrue(msg, lyricContrast(v.currentWord, worst) >= 7f)
             assertTrue(msg, lyricContrast(v.upcoming, worst) >= 5.75f)
             assertTrue(msg, lyricContrast(v.past, worst) >= 4.5f)
             assertTrue(msg, lyricContrast(v.bar, worst) >= 3f)
+            assertNotEquals(msg, v.active, v.currentWord)
+            assertNotEquals(msg, v.upcoming, v.currentWord)
+            assertTrue(msg, lyricContrast(v.currentWord, worst) > lyricContrast(v.upcoming, worst) + .75f)
             assertTrue(msg, lyricContrast(v.active, worst) > lyricContrast(v.upcoming, worst) + 1f)
             assertTrue(msg, lyricContrast(v.upcoming, worst) > lyricContrast(v.past, worst) + 1f)
             assertEquals(1f, v.active.alpha, 0f)
@@ -31,8 +34,25 @@ class LyricsVisualsTest {
                 val bg = colors.surface.copy(alpha = opacity).compositeOver(Color(cover.toInt()))
                 assertTrue(msg, lyricContrast(v.active, bg) >= 7f)
                 assertTrue(msg, lyricContrast(v.upcoming, bg) >= 5.75f)
+                assertTrue(msg, lyricContrast(v.currentWord, bg) >= 7f)
                 assertTrue(msg, lyricContrast(v.past, bg) >= 4.5f)
             }
         }
+    }
+
+    @Test fun wordProgressWithRealTimingsAndSeeks() {
+        val starts = floatArrayOf(1f, 1.8f, 4f)
+        val ends = floatArrayOf(1.7f, 3.2f, 4.5f)
+        fun at(t: Float) = starts.indices.map { lyricWordPhase(t, starts[it], ends[it]) }
+        val u = LyricWordPhase.Upcoming
+        val c = LyricWordPhase.Current
+        val d = LyricWordPhase.Completed
+        assertEquals(listOf(u,u,u), at(.95f))
+        assertEquals(listOf(c,u,u), at(1f))
+        assertEquals(listOf(d,u,u), at(1.7f))
+        assertEquals(listOf(d,c,u), at(2.5f))
+        assertEquals(listOf(d,d,c), at(4f))
+        assertEquals(listOf(d,d,d), at(4.5f))
+        assertEquals(listOf(c,u,u), at(1.1f)) // paused or backward seek
     }
 }

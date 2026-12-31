@@ -92,6 +92,35 @@ class LyricsSourcesTest {
         return LyricsSources(http, { null to Long.MAX_VALUE }, { _, _ -> }, unisonEligible)
     }
 
+    @Test fun standaloneProviderButtonIsNotLyricsButShortOrMixedTextIs() {
+        assertTrue(isUiLyricsPlaceholder(listOf("  \uFEFFУДАЛИТЬ\u00a0текст ", "удалить текст")))
+        assertFalse(isUiLyricsPlaceholder(listOf("Да")))
+        assertFalse(isUiLyricsPlaceholder(listOf("Удалить текст", "Ещё одна синтетическая строка")))
+        assertFalse(isUiLyricsPlaceholder(listOf("Хочу удалить текст сегодня")))
+        assertTrue(buildFromTimedLines(linesFromLrc("[00:01.00]Удалить текст"), 60f).isEmpty())
+        assertEquals(2, buildFromTimedLines(linesFromLrc("[00:01.00]Удалить текст\n[00:04.00]Да"), 60f).size)
+        val invalid = Lyrics("Яндекс", "line", listOf(LyricLine(1f, 3f, listOf(LyricWord("Удалить ", 1f, 2f), LyricWord("текст", 2f, 3f)))))
+        assertFalse(invalid.hasText())
+        assertFalse(Lyrics("Unison", "plain", plainText = "Удалить текст").hasText())
+        assertTrue(Lyrics("Unison", "plain", plainText = "Да").hasText())
+    }
+
+    @Test fun placeholderFallsThroughToNextProviderWithoutChangingOrdering() {
+        val requests = mutableListOf<String>()
+        val body = """{"provider":"kugou","lyrics":"[00:01.00]fixture alpha"}"""
+        val normal = mockedSources(requests, kugouCode = 200, kugouBody = body)
+            .fetch("Fixture", "Example", "", 60f, LyricsMode.Normal) { "[00:01.00]Удалить текст" }
+        assertEquals("Kugou", normal.lyrics?.source)
+        assertEquals("api.betterlyrics.org/kugou/getLyrics", requests.last())
+        requests.clear()
+        val replacement = mockedSources(requests, lrclibHit = true)
+            .fetch("Fixture", "Example", "", 60f, LyricsMode.Replacement, direct = { "Удалить текст" }) {
+                error("Yandex forbidden on replacement")
+            }
+        assertEquals("LRCLIB", replacement.lyrics?.source)
+        assertEquals(listOf("lrclib.net/api/get"), requests)
+    }
+
     @Test fun replacementDirectTextPreventsOtherProviderCalls() {
         val requests = mutableListOf<String>()
         val sources = mockedSources(requests)

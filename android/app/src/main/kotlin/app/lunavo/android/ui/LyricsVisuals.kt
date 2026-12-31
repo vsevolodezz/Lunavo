@@ -8,13 +8,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 internal data class LyricsVisuals(
     val veil: Float,
     val active: Color,
-    val sung: Color,
+    val currentWord: Color,
     val upcoming: Color,
     val past: Color,
     val bar: Color,
@@ -49,10 +50,15 @@ internal fun lyricsVisuals(colors: ColorScheme, dark: Boolean): LyricsVisuals {
         // Keep a small margin for conversion from floating-point color to rendered RGB.
         return lerp(from, active, min(1f, hi + .015f))
     }
+    val accent = legible(colors.primary, 7.25f)
+    // Monochrome themes can have the same primary and foreground. Preserve the word boundary
+    // with an intermediate monochrome tone instead of introducing a foreign hue.
+    val difference = maxOf(abs(accent.red - active.red), abs(accent.green - active.green), abs(accent.blue - active.blue))
+    val currentWord = if (difference < .12f) legible(colors.surface, 7.25f) else accent
     return LyricsVisuals(
         veil = veil,
         active = active,
-        sung = legible(lerp(active, colors.primary, .42f), 8f),
+        currentWord = currentWord,
         upcoming = legible(colors.surface, 6f),
         past = legible(colors.surface, 4.65f),
         bar = legible(colors.primary, 3f),
@@ -64,4 +70,14 @@ internal fun rememberLyricsVisuals(): LyricsVisuals {
     val colors = MaterialTheme.colorScheme
     val dark = LocalTheme.current.dark
     return remember(colors, dark) { lyricsVisuals(colors, dark) }
+}
+
+
+internal enum class LyricWordPhase { Upcoming, Current, Completed }
+
+/** Use actual word boundaries; line-only providers already interpolate words during parsing. */
+internal fun lyricWordPhase(position: Float, start: Float, end: Float): LyricWordPhase = when {
+    position < start -> LyricWordPhase.Upcoming
+    position >= end -> LyricWordPhase.Completed
+    else -> LyricWordPhase.Current
 }

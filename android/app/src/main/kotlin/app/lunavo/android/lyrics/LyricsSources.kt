@@ -46,7 +46,11 @@ class LyricLine(
 @Serializable
 data class Lyrics(val source: String = "", val kind: String = "", val lines: List<LyricLine> = emptyList(),
                  val plainText: String = "", val credit: UnisonCredit? = null, val cacheRecording: String = "") {
-    fun hasText() = lines.isNotEmpty() || plainText.isNotBlank()
+    fun hasText(): Boolean {
+        val content = if (lines.isNotEmpty()) lines.filterNot { it.gap }.map { line -> line.words.joinToString("") { it.text } }
+            else plainText.lines()
+        return content.any { it.isNotBlank() } && !isUiLyricsPlaceholder(content)
+    }
 }
 
 enum class LyricsMode {
@@ -391,7 +395,8 @@ class LyricsSources(
                     val words = groupSyllables(syllables)
                     if (words.isNotEmpty()) lines += LyricLine(start, end, words)
                 }
-                if (lines.isNotEmpty()) return "word" to lines
+                if (lines.isNotEmpty() && !isUiLyricsPlaceholder(lines.map { line -> line.words.joinToString("") { it.text } }))
+                    return "word" to lines
             }
         }
         val subtitles = calls.obj("track.subtitles.get").obj("message").obj("body").list("subtitle_list")
@@ -491,10 +496,20 @@ private fun similar(a: String, b: String): Boolean {
 
 private fun versionTags(text: String): Set<String> = text.lowercase().let { lower -> VERSION_WORDS.filterTo(HashSet()) { it in lower } }
 
+/** A provider may accidentally publish a UI button instead of lyrics. Reject only a whole
+ * payload consisting of that exact label (including duplicate lines); never strip a real line. */
+private val LABEL_SPACE = Regex("""[\p{Z}\s]+""")
+internal fun isUiLyricsPlaceholder(texts: List<String>): Boolean {
+    val lines = texts.map {
+        LABEL_SPACE.replace(Normalizer.normalize(it.replace("\uFEFF", "").replace("\u200B", ""), Normalizer.Form.NFKC), " ").trim()
+    }.filter { it.isNotEmpty() }
+    return lines.isNotEmpty() && lines.all { it.equals("Удалить текст", ignoreCase = true) }
+}
+
 /** Строки — не текст песни, а заглушка «текста нет»: тогда источник пропускается. */
 internal fun isPlaceholder(texts: List<String>): Boolean {
     val lines = texts.map { it.trim() }.filter { it.isNotEmpty() }
-    if (lines.isEmpty()) return true
+    if (lines.isEmpty() || isUiLyricsPlaceholder(texts)) return true
     val marked = lines.count { PLACEHOLDER.containsMatchIn(it) }
     // заглушка обычно одна-две строки; в настоящем китайском тексте такие слова — редкость
     if (marked > 0) return lines.size <= 4 || marked * 2 >= lines.size
@@ -554,6 +569,7 @@ internal fun linesFromLrc(lrc: String): List<Pair<Float, String>> {
 /** Построчный текст → строки с интерполированным временем слов. */
 internal fun buildFromTimedLines(pairs: List<Pair<Float, String>>, duration: Float): List<LyricLine> {
     val kept = pairs.filterNot { META_LINE.containsMatchIn(it.second) }
+    if (isUiLyricsPlaceholder(kept.map { it.second })) return emptyList()
     val lines = ArrayList<LyricLine>()
     kept.forEachIndexed { index, (start, text) ->
         if (text.isEmpty()) return@forEachIndexed
