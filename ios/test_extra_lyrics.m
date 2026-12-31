@@ -19,6 +19,11 @@ static id parseFixture(id row){
 int main(void){
  @autoreleasepool {
   if(unisonLyricsEnabled!=(LUNAVO_UNISON_ENABLED!=0)||!allowYandex(0,Automatic))return 1;
+  if(lyricUsablePlain(@" УДАЛИТЬ   ТЕКСТ \n удалить\tтекст ")||
+     lyricUsablePlain(@"\uFEFF удалить текст")||lyricUsablePlain(@"<!DOCTYPE HTML><html>UI</html>")||
+     lyricUsablePlain(@"<BODY>UI</BODY>")||!lyricUsablePlain(@"Да")||
+     !lyricUsablePlain(@"Удалить текст\nИскусственная строка")||
+     !lyricUsablePlain(@"<hello>"))return 22;
   if(![unisonETagValue(@"W/\"fixture\"") isEqualToString:@"W/\"fixture\""]||
      ![unisonETagValue(@"\"tag\"") isEqualToString:@"\"tag\""]||
      unisonETagValue(@"tag")||unisonETagValue(@"W/")||unisonETagValue(@"\"invalid\r\n\"")||
@@ -47,7 +52,7 @@ int main(void){
      externalLyricResult(valid,NO,title,artist,@"Other",72)||externalLyricResult(valid,NO,title,artist,album,45))return 5;
   for(id x in @[@{},@{@"provider":@"qq",@"lyrics":raw},@{@"error":@"missing",@"provider":@"kugou",@"lyrics":raw},
                 @{@"provider":@"kugou",@"lyrics":@"no time"},@{@"provider":@"kugou",@"lyrics":@"[00:70]bad"},
-                @{@"provider":@"kugou",@"lyrics":@"<html>"},@{@"provider":@"kugou",@"lyrics":@12}]){
+                @{@"provider":@"kugou",@"lyrics":@"<html>"},@{@"provider":@"kugou",@"lyrics":@"[00:02] УДАЛИТЬ  ТЕКСТ "},@{@"provider":@"kugou",@"lyrics":@12}]){
     if(externalLyricResult(x,NO,title,artist,album,72))return 6;
   }
   NSDictionary *entry=@{@"song":title,@"artist":artist,@"album":album,@"duration":@72,
@@ -72,6 +77,8 @@ int main(void){
   }
   if(externalLyricResult(@{@"success":@(NO),@"data":entry},YES,title,artist,album,72)||
      externalLyricResult(nil,YES,title,artist,album,72))return 9;
+  NSMutableDictionary *placeholder=[entry mutableCopy];[placeholder setObject:@"\uFEFF  Удалить текст  " forKey:@"lyrics"];
+  if(parseFixture(placeholder))return 23;
   NSMutableDictionary *updated=[entry mutableCopy];
   [updated addEntriesFromDictionary:@{@"lyrics":@"Edited fictional marker.",@"submitter":@{@"displayName":@"New editor",@"keyId":@"new_key"}}];
   id revised=parseFixture(updated);

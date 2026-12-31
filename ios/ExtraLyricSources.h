@@ -1,4 +1,5 @@
 #pragma once
+#import "LyricPayload.h"
 /* Maintainer confirmed Lunavo is a free personal project. Reassess the
    service's eligibility and underlying lyric rights before changing its distribution. */
 #ifndef LUNAVO_UNISON_ENABLED
@@ -69,8 +70,9 @@ static NSDictionary *externalLyricResult(id payload,BOOL unison,NSString *title,
     format=lyricString(get(row,@"format"));
     if(!song||!key||!name.length||name.length>128||(![format isEqualToString:@"lrc"]&&![format isEqualToString:@"plain"]))return nil;
   }else if(![lyricString(get(row,@"provider")) isEqualToString:@"kugou"]||get(row,@"error"))return nil;
+  if([format isEqualToString:@"plain"]){raw=lyricUsablePlain(raw);if(!raw)return nil;}
   if([format isEqualToString:@"lrc"]){
-    BOOL timed=0;
+    BOOL timed=0;NSMutableArray *timedRows=[NSMutableArray new];
     for(NSUInteger i=0;i<rows.count;i++){
       NSString *line=trimText([rows objectAtIndexedSubscript:i]);NSArray *p=[line componentsSeparatedByString:@"]"];
       if(p.count!=2||![line hasPrefix:@"["])continue;
@@ -81,9 +83,9 @@ static NSDictionary *externalLyricResult(id payload,BOOL unison,NSString *title,
       NSArray *t=[tag componentsSeparatedByString:@":"];
       if(t.count!=2||!stampOK([t objectAtIndexedSubscript:0],0)||!stampOK([t objectAtIndexedSubscript:1],1)||[[t objectAtIndexedSubscript:1] doubleValue]>=60||!trimText([p objectAtIndexedSubscript:1]).length)continue;
       if([[t objectAtIndexedSubscript:0] doubleValue]*60+[[t objectAtIndexedSubscript:1] doubleValue]>duration+4)return nil;
-      timed=1;
+      timed=1;[timedRows addObject:trimText([p objectAtIndexedSubscript:1])];
     }
-    if(!timed)return nil;
+    if(!timed||!lyricUsablePlain([timedRows componentsJoinedByString:@"\n"]))return nil;
   }
   if(!unison)return @{@"raw":raw,@"format":format};
   /* The result always carries BOTH credits; never cache text separately from this envelope. */

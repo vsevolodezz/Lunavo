@@ -52,7 +52,9 @@ int main(void){
     LunavoLyricColors c=lunavoEditorialLyricColors(surfaces[i],inks[i],colors[k],colors[j],dark);
     double p=lunavoTextContrast(c.past,background),u=lunavoTextContrast(c.upcoming,background),a=lunavoTextContrast(c.active,background);
     assert(p>=4.5&&u>=p*1.14&&a>=u*1.13&&a>=7);
-    for(int step=0;step<=20;step++)assert(lunavoTextContrast(lunavoMixRgb(c.active,c.word,step/20.),background)>=6.95);
+    assert(lunavoTextContrast(c.word,background)>=4.5);
+    int delta=0;for(int shift=16;shift>=0;shift-=8){int d=((c.word>>shift)&255)-((c.active>>shift)&255);if(d<0)d=-d;if(d>delta)delta=d;}
+    assert(c.underlineWord||delta>=48);
   }
   // Native system slider is always visible with a full-width 44pt row.
   for(int w=284;w<=404;w++){

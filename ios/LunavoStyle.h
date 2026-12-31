@@ -63,7 +63,7 @@ static inline int lunavoReadingTone(int surface,int full,int background,double t
   }
   return color;
 }
-typedef struct {int past,upcoming,active,word;} LunavoLyricColors;
+typedef struct {int past,upcoming,active,word,underlineWord;} LunavoLyricColors;
 static inline LunavoLyricColors lunavoEditorialLyricColors(int surface,int ink,int accent,int seed,int dark){
   int background=lunavoEditorialBackgroundBound(surface,seed,dark);
   int active=lunavoTextContrast(ink,background)>=7?ink:(dark?0xffffff:0);
@@ -73,8 +73,14 @@ static inline LunavoLyricColors lunavoEditorialLyricColors(int surface,int ink,i
   if(upcomingTarget<5.55)upcomingTarget=5.55;
   int past=lunavoReadingTone(surface,active,background,pastTarget);
   int upcoming=lunavoReadingTone(surface,active,background,upcomingTarget);
-  int word=lunavoMixRgb(active,accent,.24);
-  if(lunavoTextContrast(word,background)<7)word=lunavoMixRgb(active,accent,.12);
-  if(lunavoTextContrast(word,background)<7)word=active;
-  return (LunavoLyricColors){past,upcoming,active,word};
+  // Current word uses the actual theme accent, not a slight tint of completed ink.
+  // If the accent cannot be read, move only as far toward the readable ink as needed.
+  int word=lunavoTextContrast(accent,background)>=4.58?accent:lunavoReadingTone(accent,active,background,4.58);
+  int delta=0;
+  for(int shift=16;shift>=0;shift-=8){
+    int d=((word>>shift)&255)-((active>>shift)&255);if(d<0)d=-d;if(d>delta)delta=d;
+  }
+  // With near-monochrome themes the current word has a non-colour cue too.
+  int underline=delta<48||lunavoTextContrast(word,active)<1.17;
+  return (LunavoLyricColors){past,upcoming,active,word,underline};
 }

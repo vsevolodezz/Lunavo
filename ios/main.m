@@ -3,6 +3,7 @@
 #import "LyricRoute.h"
 #import "ReleaseVersion.h"
 #import "LyricTiming.h"
+#import "LyricWordTiming.h"
 #import "Platform.h"
 #import "Visual.h"
 #import "SystemVolume.h"
@@ -157,6 +158,16 @@ static BOOL stampOK(NSString *s, BOOL secondsPart) {
   for (NSUInteger i = 0; i < count; i++)
     buf[i] = [s characterAtIndex:i];
   return validStamp(buf, (unsigned)count, secondsPart);
+}
+static BOOL lyricHasTimedMarkup(NSString *raw){
+  NSArray *rows=[raw componentsSeparatedByString:@"\n"];
+  for(NSUInteger i=0;i<rows.count;i++){
+    NSArray *p=[trimText(rows[i]) componentsSeparatedByString:@"]"];
+    if(p.count<2||![p[0] hasPrefix:@"["])continue;
+    NSArray *t=[[p[0] substringFromIndex:1] componentsSeparatedByString:@":"];
+    if(t.count==2&&stampOK(t[0],0)&&stampOK(t[1],1)&&[t[1] doubleValue]<60)return 1;
+  }
+  return 0;
 }
 static NSString *esc(NSString *s) {
   return [s stringByAddingPercentEncodingWithAllowedCharacters:
@@ -549,7 +560,10 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   NSString *resumeID;
   BOOL playedCurrent;
   NSString *token, *uid, *message, *query, *waveID;
-  NSArray *rows, *queue, *lines, *times;
+  NSArray *rows, *queue, *lines, *times,*lyricInlineRows;
+  __weak NSArray *lyricInlineLines,*lyricInlineTimes;
+  NSData *wordPaintSpans;
+  NSInteger wordPaintLine,lastPaintCurrent,lastPaintCompleted;
   NSMutableArray *likes, *likeActions;
   NSArray *menuPins,*menuDisliked;
   BOOL menuPinsFresh,menuPinsLoading,menuPinWriting,menuDislikesLoading,menuPlaylistBusy;
@@ -790,8 +804,12 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     player=[AVPlayer playerWithURL:file];player.muted=YES;
     lines=@[@"Стихает дождь на мостовой",@"В витринах тёплый, жёлтый свет",@"И город снова дышит светом",@"Там, где растаял шум дождя",@"Останется лишь этот вечер"];
     times=@[@18,@45,@78,@109,@137];lyricState=LyricFound;
+    if([args containsObject:@"-LunavoPreviewLyrics"]){
+      [self parseLyrics:@"[00:18.00]Стихает дождь на мостовой\n[00:45.00]В витринах тёплый, жёлтый свет\n[01:18.00]<01:18.00>И <01:18.70>город <01:19.40>снова <01:20.20>дышит <01:21.10>светом<01:22.00>\n[01:49.00]Там, где растаял шум дождя\n[02:17.00]Останется лишь этот вечер"];
+      NSCAssert(lyricInlineRows.count==lines.count&&[lyricInlineRows[2] length]>0,@"Simulator enhanced LRC fixture was not parsed");
+    }
     if([args containsObject:@"-LunavoPreviewLyricsPlain"]){times=nil;lines=[lines arrayByAddingObjectsFromArray:lines];}
-    long fixtureTime=[args containsObject:@"-LunavoPreviewLyricsEarly"]?19:81;
+    long fixtureTime=[args containsObject:@"-LunavoPreviewLyricsEarly"]?19:[args containsObject:@"-LunavoPreviewLyrics"]?79:81;
     [player seekToTime:(CMTime){fixtureTime,1,1,0} toleranceBefore:(CMTime){0,1,1,0} toleranceAfter:(CMTime){0,1,1,0}];
     return;
   }
@@ -2137,7 +2155,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     pos=layout.contentHeight;body.scrollEnabled=pos>h;[self requestHighResCover];
   }
   if (page == Lyrics) {
-    activeLine = lastPaintLine = -1;
+    activeLine=lastPaintLine=wordPaintLine=-1;wordPaintSpans=nil;lastPaintCurrent=lastPaintCompleted=-2;
     followAt=oldFollow;scrollTime=0;
     lastPaint = -1;
     followAgain=retainLyrics&&times.count;
@@ -2779,7 +2797,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if(!raw.length){[self fallbackAfterFck:@"Текст не найден"];return;}
     self->lyricsSource=@"F#ck Censor";self->sourceFailure=0;self->extraLyricCredits=nil;self->unisonETag=self->unisonQuery=nil;
     [self parseLyrics:raw];
-    if(!self->lines.count){
+    if(!self->lines.count&&!lyricHasTimedMarkup(raw)&&(raw=lyricUsablePlain(raw))){
       NSArray *all=[raw componentsSeparatedByString:@"\n"];
       NSMutableArray *plain=[NSMutableArray new];
       for(NSUInteger i=0;i<all.count&&plain.count<500;i++){
@@ -4461,45 +4479,47 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
        toleranceAfter:zero];
 }
 - (void)paintWords:(NSInteger)i time:(double)t {
-  if (i < 0 || (lastPaintLine == i && t>=lastPaint&&t-lastPaint<.030))
-    return;
-  lastPaintLine = i;
-  lastPaint = t;
-  UILabel *l = lyricViews[i];
-  NSString *text = lines[i];
-  double start = [times[i] doubleValue];
-  double next = i + 1 < (NSInteger)times.count
-                    ? [times[i + 1] doubleValue]
-                    : itemSeconds(player);
-  double end = sungEnd(start, next, text.length);
-  NSArray *parts = [text componentsSeparatedByString:@" "];
-  double total = 0;
-  for (NSUInteger k = 0; k < parts.count; k++)
-    if ([parts[k] length])
-      total += [parts[k] length] + 1.5;
-  if (!total)
-    return;
-  NSMutableAttributedString *styled =
-      [[NSMutableAttributedString alloc] initWithString:text];
-  [styled addAttribute:NSFontAttributeName value:l.font range:(NSRange){0,text.length}];
-  NSUInteger cursor = 0;
-  double at = start;
-  for (NSUInteger k = 0; k < parts.count; k++) {
-    NSUInteger len = [parts[k] length];
-    if (len) {
-      double until = at + (end - start) * (len + 1.5) / total;
-      double glow = blendWord(t, at, until);
-      double lit = limitTime((t - at + 0.08) / 0.16, 0, 1);
-      int ink=lunavoMixRgb(lyricColors.active,lyricColors.word,.22*lit+.78*glow);
-      UIColor *color=visualColor(ink,1);
-      [styled addAttribute:NSForegroundColorAttributeName
-                     value:color
-                     range:(NSRange){cursor, len}];
-      at = until;
+  if(i<0||!times.count||i>=(NSInteger)lyricViews.count)return;
+  if(lastPaintLine==i&&t>=lastPaint&&t-lastPaint<.030)return;
+  UILabel *labelView=lyricViews[i];NSString *text=lines[i];
+  if(wordPaintLine!=i){
+    wordPaintLine=i;wordPaintSpans=nil;
+    if(text.length&&text.length<=LyricWordTextMax){
+      unsigned short chars[LyricWordTextMax];
+      for(NSUInteger j=0;j<text.length;j++)chars[j]=[text characterAtIndex:j];
+      NSData *marks=nil;
+      if(lines==lyricInlineLines&&times==lyricInlineTimes&&i<(NSInteger)lyricInlineRows.count)marks=lyricInlineRows[i];
+      double start=[times[i] doubleValue],next=i+1<(NSInteger)times.count?[times[i+1] doubleValue]:itemSeconds(player);
+      if(!(next>0))next=str(get(track,@"durationMs")).doubleValue/1000.;
+      LyricTimedWord words[LyricWordMarksMax];int usedActual;
+      unsigned count=lyricBuildWords(chars,(unsigned)text.length,marks.bytes,(unsigned)(marks.length/sizeof(LyricWordMark)),start,next,words,&usedActual);
+      if(count)wordPaintSpans=[NSData dataWithBytes:words length:count*sizeof(LyricTimedWord)];
     }
-    cursor += len + 1;
   }
-  l.attributedText = styled;
+  const LyricTimedWord *words=wordPaintSpans.bytes;NSUInteger count=wordPaintSpans.length/sizeof(LyricTimedWord);
+  if(!count){labelView.textColor=rgb(lyricColors.active);lastPaintLine=i;lastPaint=t;return;}
+  NSInteger completed=0,current=-1;
+  for(NSUInteger j=0;j<count;j++){
+    LyricWordPhase phase=lyricWordPhase(t,words[j]);
+    if(phase==LyricWordCompleted)completed++;
+    else if(phase==LyricWordCurrent)current=j;
+  }
+  BOOL unchanged=lastPaintLine==i&&lastPaintCurrent==current&&lastPaintCompleted==completed;
+  lastPaintLine=i;lastPaint=t;lastPaintCurrent=current;lastPaintCompleted=completed;
+  if(unchanged)return;
+  NSMutableAttributedString *styled=[[NSMutableAttributedString alloc] initWithString:text];
+  [styled addAttribute:NSFontAttributeName value:labelView.font range:(NSRange){0,text.length}];
+  [styled addAttribute:NSForegroundColorAttributeName value:rgb(lyricColors.past) range:(NSRange){0,text.length}];
+  for(NSUInteger j=0;j<count;j++){
+    LyricTimedWord w=words[j];if(w.from+w.length>text.length||!w.length)continue;
+    LyricWordPhase phase=lyricWordPhase(t,w);
+    int ink=phase==LyricWordCompleted?lyricColors.active:phase==LyricWordCurrent?lyricColors.word:lyricColors.past;
+    NSRange range={w.from,w.length};
+    [styled addAttribute:NSForegroundColorAttributeName value:rgb(ink) range:range];
+    if(phase==LyricWordCurrent&&lyricColors.underlineWord)
+      [styled addAttribute:NSUnderlineStyleAttributeName value:[NSNumber numberWithInteger:1] range:range];
+  }
+  labelView.attributedText=styled;
 }
 - (void)layoutLyricRowsKeepingAnchor:(BOOL)keep {
   if(!lyricViews.count||lyricViews.count!=lyricJumpButtons.count)return;
@@ -4537,6 +4557,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSInteger current = lo - 1;
   BOOL changed = current != activeLine;
   if (changed) {
+    lastPaintLine=-1;wordPaintLine=-1;wordPaintSpans=nil;
     UILabel *before=activeLine>=0?lyricViews[activeLine]:nil;
     UILabel *after=current>=0?lyricViews[current]:nil;
     if(before){
@@ -4635,8 +4656,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       self->extraLyricCredits=unison?entry:nil;self->unisonETag=unison?newETag:nil;self->unisonQuery=unison?url.absoluteString:nil;self->unisonCheckedAt=CACurrentMediaTime();
       self->lyricsSource=unison?@"Unison":@"Kugou";
       if([entry[@"format"] isEqualToString:@"plain"]){
-        self->lines=[entry[@"raw"] componentsSeparatedByString:@"\n"];self->times=nil;
-        self->lyricsTask=nil;self->lyricState=LyricFound;if(self->page==Lyrics)[self draw];return;
+        NSString *text=lyricUsablePlain(entry[@"raw"]);
+        if(text){self->lines=[text componentsSeparatedByString:@"\n"];self->times=nil;
+          self->lyricsTask=nil;self->lyricState=LyricFound;if(self->page==Lyrics)[self draw];return;}
       }
       [self parseLyrics:entry[@"raw"]];if(self->lines.count)return;
     }
@@ -4700,7 +4722,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       if (duration > 0 && delta > 4)
         continue;
       if (!plain.length)
-        plain = trimText(str(get(row, @"plainLyrics")));
+        plain = lyricUsablePlain(str(get(row, @"plainLyrics")));
       NSString *candidate = str(get(row, @"syncedLyrics"));
       if (duration > 0 && delta <= best && candidate.length) {
         best = delta;
@@ -4719,6 +4741,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   });
 }
 - (void)finishPlain:(NSString *)plain {
+  plain=lyricUsablePlain(plain);
   if (!plain.length) {
     lyricsSource = nil;
     if (allowYandex(replaced, lyricMode))
@@ -4838,8 +4861,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
               [self fallbackLyrics];
             }
           } else {
-            raw = trimText(raw);
-            self->lyricsSource = raw.length ? @"Текст · Яндекс" : nil;
+            raw=lyricUsablePlain(raw);
+            self->lyricsSource=raw.length?@"Текст · Яндекс":nil;
             self->times = nil;
             self->lines =
                 raw.length ? [raw componentsSeparatedByString:@"\n"] : nil;
@@ -4850,7 +4873,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       });
 }
 - (void)parseLyrics:(NSString *)s {
-  NSMutableArray *a = [NSMutableArray new], *b = [NSMutableArray new];
+  NSMutableArray *a=[NSMutableArray new],*b=[NSMutableArray new],*inlineRows=[NSMutableArray new];BOOL anyActual=0;
   NSArray *all = [s componentsSeparatedByString:@"\n"];
   for (NSUInteger i = 0; i < all.count && a.count < 500; i++) {
     NSArray *parts = [trimText(all[i]) componentsSeparatedByString:@"]"];
@@ -4867,12 +4890,25 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     double timestamp = [stamp[0] doubleValue] * 60 + sec;
     if (b.count && timestamp < [b[b.count - 1] doubleValue])
       continue;
-    [a addObject:trimText(parts[1])];
+    NSString *line=trimText(parts[1]);NSData *metadata=[NSData dataWithBytes:0 length:0];
+    if(line.length<=LyricWordTextMax){
+      unsigned short raw[LyricWordTextMax],clean[LyricWordTextMax];LyricWordMark marks[LyricWordMarksMax];unsigned count=0;
+      for(NSUInteger j=0;j<line.length;j++)raw[j]=[line characterAtIndex:j];
+      unsigned cleanLength=lyricStripWordMarks(raw,(unsigned)line.length,clean,marks,&count);
+      if(cleanLength!=line.length)line=[[NSString alloc] initWithCharacters:clean length:cleanLength];
+      if(count){metadata=[NSData dataWithBytes:marks length:count*sizeof(LyricWordMark)];anyActual=1;}
+    }
+    if(!line.length)continue;
+    [a addObject:line];[inlineRows addObject:metadata];
     [b addObject:F(@"%.3f",
                    [stamp[0] doubleValue] * 60 + [stamp[1] doubleValue])];
   }
-  lines = a;
-  times = lyricTimingMatches(s3LyricsURL!=nil,s3Playback)?b:nil;
+  if(!lyricUsablePlain([a componentsJoinedByString:@"\n"])){
+    lines=times=lyricInlineRows=nil;lyricInlineLines=lyricInlineTimes=nil;lyricsSource=nil;return;
+  }
+  lines=a;
+  times=lyricTimingMatches(s3LyricsURL!=nil,s3Playback)?b:nil;
+  lyricInlineRows=times&&anyActual?inlineRows:nil;lyricInlineLines=lines;lyricInlineTimes=times;
   if(!lines.count){lyricsSource=nil;return;}
   lyricsTask=nil;lyricState=LyricFound;
   if(page==Lyrics)[self draw];

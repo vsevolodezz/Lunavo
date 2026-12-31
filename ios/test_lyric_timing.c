@@ -1,4 +1,5 @@
 #include "LyricTiming.h"
+#include "LyricWordTiming.h"
 int main(void) {
   if (lineTravel(1) != 0.18 || lineTravel(-900) != 0.28 ||
       lineTravel(230) != 0.2)
@@ -25,5 +26,31 @@ int main(void) {
       lyricPartialFadeLength(470,32,480,480)!=10||
       lyricPartialFadeLength(440,70,480,480)!=24||
       lyricPartialFadeLength(480,44,480,480)!=0)return 9;
+  // Actual enhanced LRC: synthetic words with nonuniform times and explicit final mark.
+  const unsigned short fixture[]={'<','0','0',':','0','2','.','0','>','r','a','i','n',' ','<','0','0',':','0','3','.','3','>','s','k','y','<','0','0',':','0','4','.','0','>'};
+  unsigned short clean[128];LyricWordMark marks[LyricWordMarksMax];LyricTimedWord words[LyricWordMarksMax];unsigned count=0;
+  unsigned n=lyricStripWordMarks(fixture,sizeof(fixture)/sizeof(fixture[0]),clean,marks,&count);
+  if(n!=8||count!=3||marks[0].offset!=0||marks[1].offset!=5||marks[2].offset!=8)return 10;
+  int actual=0;unsigned wordsN=lyricBuildWords(clean,n,marks,count,2,8,words,&actual);
+  if(!actual||wordsN!=2||words[0].from!=0||words[0].length!=4||words[0].start!=2||words[0].end!=3.3||
+     words[1].from!=5||words[1].length!=3||words[1].start!=3.3||words[1].end!=4)return 11;
+  if(lyricWordPhase(1.9,words[0])!=LyricWordUpcoming||lyricWordPhase(2,words[0])!=LyricWordCurrent||
+     lyricWordPhase(3.3,words[0])!=LyricWordCompleted||lyricWordPhase(3.3,words[1])!=LyricWordCurrent||
+     lyricWordPhase(4,words[1])!=LyricWordCompleted||lyricWordPhase(2.5,words[1])!=LyricWordUpcoming)return 12;
+  // Seek backwards / pause same time remains deterministic; whitespace and UTF16 preserved.
+  const unsigned short plain[]={'A',' ',' ',0xd83d,0xde03,'\t','B'};
+  wordsN=lyricBuildWords(plain,sizeof(plain)/sizeof(plain[0]),0,0,10,20,words,&actual);
+  if(actual||wordsN!=3||words[1].from!=3||words[1].length!=2||words[2].from!=6||
+      lyricWordPhase(words[1].start,words[0])!=LyricWordCompleted||lyricWordPhase(words[1].start,words[1])!=LyricWordCurrent||
+      lyricWordPhase(words[1].start,words[2])!=LyricWordUpcoming)return 13;
+  // Invalid decreasing / outside-line marks fall back to bounded line estimate, not bogus precise timing.
+  marks[0]=(LyricWordMark){0,18};marks[1]=(LyricWordMark){5,14};
+  wordsN=lyricBuildWords(clean,n,marks,2,10,12,words,&actual);
+  if(actual||wordsN!=2||words[0].start!=10||words[1].end>12)return 14;
+  // Marked adjacent CJK chunks have explicit boundaries even without spaces.
+  const unsigned short adjacent[]={'<','0',':','1','>',0x96e8,'<','0',':','2','>',0x5149,'<','0',':','3','>'};
+  n=lyricStripWordMarks(adjacent,sizeof(adjacent)/sizeof(adjacent[0]),clean,marks,&count);
+  wordsN=lyricBuildWords(clean,n,marks,count,1,6,words,&actual);
+  if(!actual||n!=2||wordsN!=2||words[0].length!=1||words[1].from!=1||words[1].start!=2)return 15;
   return 0;
 }

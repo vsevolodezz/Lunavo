@@ -68,6 +68,7 @@ __attribute__((objc_root_class))
 - (NSString *)stringByTrimmingCharactersInSet:(NSCharacterSet *)set;
 + (id)stringWithFormat:(NSString *)fmt, ...;
 - (id)initWithData:(NSData *)data encoding:(NSUInteger)enc;
+- (id)initWithCharacters:(const unsigned short *)characters length:(NSUInteger)len;
 - (NSString *)stringByAppendingString:(NSString *)s;
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)s
                                         withString:(NSString *)r;
@@ -571,6 +572,7 @@ typedef struct {
 } NSRange;
 extern NSString *const NSForegroundColorAttributeName;
 extern NSString *const NSFontAttributeName;
+extern NSString *const NSUnderlineStyleAttributeName;
 @interface NSMutableAttributedString : NSObject
 - (id)initWithString:(NSString *)s;
 - (void)addAttribute:(NSString *)key value:(id)v range:(NSRange)range;
