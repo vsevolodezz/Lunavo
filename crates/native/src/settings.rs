@@ -574,3 +574,47 @@ fn narrow_switch_reserves_wrapped_label_height() {
         });
     });
 }
+
+#[test]
+fn appearance_toggles_fit_narrow_windows_in_both_states() {
+    // All appearance switches use the same painted track/thumb. Inspect actual
+    // egui shapes, not a reconstruction of the expected geometry.
+    let controls = [
+        (K::AccentFromCover, "Цвет из обложки"),
+        (K::AmbientBackground, "Атмосферный фон"),
+        (K::CoverSpin, "Рамка обложки вращается"),
+        (K::CoverPulse, "Обложка дышит в такт"),
+        (K::CalmWhenInactive, "Экономия в фоне"),
+    ];
+    for width in [180., 240., 360.] {
+        for dpi in [1., 1.25, 2.] {
+            for on in [false, true] {
+                let ctx = Context::default();
+                let store = SettingsStore::in_memory();
+                for (key, _) in controls { store.set(key, V::Bool(on)); }
+                let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))), ..Default::default() };
+                raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                let out = ctx.run(raw, |ctx| {
+                    let p = Palette::apply(ctx, &store, None);
+                    CentralPanel::default().show(ctx, |ui| {
+                        for (key, name) in controls { switch(ui, &store, p, key, name); }
+                    });
+                });
+                let tracks: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if (r.rect.width()-50.).abs()<0.1 && (r.rect.height()-28.).abs()<0.1 => Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect();
+                let thumbs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius >= 8. && c.radius <= 11. => Some(Rect::from_center_size(c.center, Vec2::splat(c.radius * 2.))),
+                    _ => None,
+                }).collect();
+                assert_eq!(tracks.len(), controls.len(), "width={width} dpi={dpi} on={on}");
+                assert_eq!(thumbs.len(), controls.len());
+                for ((track, clip), thumb) in tracks.iter().zip(thumbs.iter()) {
+                    assert!(clip.expand(0.1).contains_rect(*track) && track.expand(0.1).contains_rect(*thumb));
+                    assert!(track.right() <= width + 0.1);
+                }
+            }
+        }
+    }
+}

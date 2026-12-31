@@ -5,21 +5,31 @@ use super::*;
 use std::f32::consts::TAU;
 
 fn focus_cover_radius(size: f32) -> u8 { (size * 0.068).clamp(7., 42.) as u8 }
-fn focus_lyric_edges(ui: &Ui, scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>, scale: f32, bg: Color32) {
+fn record_partial_lyric_edges(viewport: Rect, line: Rect, edges: &mut [f32; 2]) {
+    if line.top() < viewport.top() && line.bottom() > viewport.top() {
+        edges[0] = edges[0].max(line.bottom() - viewport.top());
+    }
+    if line.top() < viewport.bottom() && line.bottom() > viewport.bottom() {
+        edges[1] = edges[1].max(viewport.bottom() - line.top());
+    }
+}
+fn lyric_edges(ui: &Ui, scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>, scale: f32, bg: Color32, edges: [f32; 2], opaque_panel: bool) {
+    // In the full-window light theme an opaque gradient can show as a bright
+    // rectangle over the artwork-tinted surface; retain tight clipping there.
+    // The lyrics dock's panel is opaque, so its fade works in either theme.
+    if !ui.visuals().dark_mode && !opaque_panel { return; }
     let rect = scroll.inner_rect.intersect(ui.clip_rect());
-    let fade = (24. * scale).min(rect.height() * 0.18);
-    if fade <= 0. || !rect.is_positive() { return; }
-    let above = scroll.state.offset.y > 0.5;
-    let below = scroll.state.offset.y + scroll.inner_rect.height() + 0.5 < scroll.content_size.y;
-    for (show, y, inner) in [
-        (above, rect.top(), rect.top() + fade),
-        (below, rect.bottom(), rect.bottom() - fade),
-    ] {
-        if !show { continue; }
+    if !rect.is_positive() { return; }
+    // Fade only the visible piece of an actually clipped, non-active line.
+    // The trailing spacer is not text and must not draw a gradient.
+    for (edge, direction, extent) in [(rect.top(), 1., edges[0]), (rect.bottom(), -1., edges[1])] {
+        let fade = extent.min(24. * scale).min(rect.height() * 0.18);
+        if fade <= 0. { continue; }
+        let inner = edge + direction * fade;
         let mut mesh = eframe::egui::Mesh::default();
         for (x, y, color) in [
-            (rect.left(), y, bg),
-            (rect.right(), y, bg),
+            (rect.left(), edge, bg),
+            (rect.right(), edge, bg),
             (rect.right(), inner, Color32::TRANSPARENT),
             (rect.left(), inner, Color32::TRANSPARENT),
         ] { mesh.colored_vertex(pos2(x, y), color); }
@@ -28,6 +38,7 @@ fn focus_lyric_edges(ui: &Ui, scroll: &eframe::egui::scroll_area::ScrollAreaOutp
         ui.painter().add(Shape::mesh(mesh));
     }
 }
+
 
 
 const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензуры";
@@ -509,6 +520,49 @@ fn readable(color: Color32, bg: Color32) -> Color32 {
     }
     target
 }
+#[derive(Clone, Copy)]
+struct FocusLyricColors {
+    past: Color32,
+    future: Color32,
+    active: Color32,
+    highlight: Color32,
+    active_min: f32,
+}
+
+fn lyric_contrast_toward(color: Color32, ink: Color32, bg: Color32, minimum: f32) -> Color32 {
+    for step in 0..=32 {
+        let c = color.lerp_to_gamma(ink, step as f32 / 32.);
+        if contrast(c, bg) >= minimum { return c; }
+    }
+    ink
+}
+
+fn focus_lyric_colors(bg: Color32, ink: Color32, accent: Color32) -> FocusLyricColors {
+    let high = contrast(ink, bg);
+    let room = (high - 4.5).max(0.);
+    // Use contrast, not fixed opacity: dark, light and artwork-derived colors
+    // must keep the same past < upcoming < active hierarchy.
+    let past = lyric_contrast_toward(bg, ink, bg, 4.5 + 0.20 * room);
+    let future = lyric_contrast_toward(bg, ink, bg, 4.5 + 0.52 * room);
+    let active_min = (4.5 + 0.86 * room).max(7.).min(high);
+    let active = lyric_contrast_toward(bg, ink, bg, active_min);
+    let highlight = lyric_contrast_toward(accent, ink, bg, active_min);
+    FocusLyricColors { past, future, active, highlight, active_min }
+}
+
+impl FocusLyricColors {
+    fn word(self, base: Color32, ink: Color32, bg: Color32, sung: f32, done: f32, emphasis: f32) -> Color32 {
+        if emphasis <= 0. { return base; }
+        // Mixing two hue colors in gamma space can reduce contrast, even if
+        // both endpoints passed. Enforce the interpolated contrast floor too.
+        let word = self.active.lerp_to_gamma(self.highlight, sung).lerp_to_gamma(ink, done);
+        let word = lyric_contrast_toward(word, ink, bg, self.active_min);
+        let base_contrast = contrast(base, bg);
+        let minimum = base_contrast + (self.active_min - base_contrast).max(0.) * emphasis;
+        lyric_contrast_toward(base.lerp_to_gamma(word, emphasis), ink, bg, minimum)
+    }
+}
+
 #[test]
 fn lyrics_states() {
     use ym_services::LyricsStatus::*;
@@ -534,6 +588,62 @@ fn lyrics_contrast() {
         }
     }
 }
+#[test]
+fn desktop_lyric_hierarchy_keeps_dark_light_artwork_and_dock_palettes_legible() {
+    let ctx = Context::default();
+    let store = SettingsStore::in_memory();
+    store.set(K::AccentFromCover, V::Bool(true));
+    for theme in ["dark", "light"] {
+        store.set(K::ThemeMode, V::Str(theme.into()));
+        for variant in ["content", "monochrome", "vibrant", "neutral", "fidelity", "tonalSpot", "expressive"] {
+            store.set(K::SchemeVariant, V::Str(variant.into()));
+            for seed in [0xff9c4dff, 0xfff72c51, 0xfffaff00, 0xff00f5ff, 0xff12ad54, 0xff9d9d9d] {
+                let p = Palette::apply(&ctx, &store, Some(seed));
+                for bg in [p.bg, p.panel] {
+                    let ink = readable(p.ink, bg);
+                    let accent = readable(p.accent, bg);
+                    let c = focus_lyric_colors(bg, ink, accent);
+                    let past = contrast(c.past, bg);
+                    let next = contrast(c.future, bg);
+                    let high = contrast(ink, bg);
+                    assert!(past >= 4.5 && next >= past && contrast(c.active, bg) >= c.active_min);
+                    if high >= 9. { assert!(next >= past * 1.15 && c.active_min >= next && c.active_min >= 7.); }
+                    // Focus covers its art-derived backdrop with two overlays,
+                    // allowing at most roughly 7.3% artwork contribution.
+                    for art in [Color32::BLACK, Color32::WHITE] {
+                        let ambient = bg.lerp_to_gamma(art, if bg == p.bg { 0.073 } else { 0. });
+                        assert!(contrast(c.past, ambient) >= 4.5 && contrast(c.future, ambient) >= 4.5);
+                        assert!(contrast(c.active, ambient) >= 7. && contrast(c.highlight, ambient) >= 7.);
+                    }
+                    for base in [c.past, c.future] {
+                        for sung in [0., 0.25, 0.5, 0.75, 1.] {
+                            for done in [0., 0.5, 1.] {
+                                for emphasis in [0., 0.25, 0.5, 0.75, 1.] {
+                                    let ratio = contrast(c.word(base, ink, bg, sung, done, emphasis), bg);
+                                    assert!(ratio >= 4.5, "{theme} {seed:08x}: {ratio}");
+                                    if emphasis == 1. { assert!(ratio + 0.01 >= c.active_min); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn focus_fades_only_a_partially_visible_line() {
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(300., 200.));
+    let mut edges = [0.; 2];
+    record_partial_lyric_edges(viewport, Rect::from_min_size(pos2(0., 0.), vec2(240., 35.)), &mut edges);
+    record_partial_lyric_edges(viewport, Rect::from_min_size(pos2(0., 165.), vec2(240., 35.)), &mut edges);
+    assert_eq!(edges, [0., 0.]);
+    record_partial_lyric_edges(viewport, Rect::from_min_size(pos2(0., -25.), vec2(240., 35.)), &mut edges);
+    record_partial_lyric_edges(viewport, Rect::from_min_size(pos2(0., 192.), vec2(240., 35.)), &mut edges);
+    assert_eq!(edges, [10., 8.]);
+}
+
 fn orbit(rect: Rect, n: usize) -> Vec<Pos2> {
     let radii = rect.size() * 0.5;
     let at = |i: usize| rect.center() + Vec2::angled(2.23 + TAU * i as f32 / 720.) * radii;
@@ -1329,6 +1439,9 @@ impl App {
         let ink = readable(self.p.ink, bg);
         let muted = readable(bg.lerp_to_gamma(ink, 0.70), bg);
         let accent = readable(self.p.accent, bg);
+        let hierarchy = focus_lyric_colors(bg, ink, accent);
+        let rail_scale = if focus { scale } else { 1. };
+        let fade_edges = focus || in_dock;
         if !in_dock && !focus {
             ui.heading("Текст");
         }
@@ -1358,17 +1471,19 @@ impl App {
         }
         // ScrollArea normally paints beyond its viewport by clip_rect_margin;
         // a focus fade must start at the actual clipping boundary.
-        if focus { ui.visuals_mut().clip_rect_margin = 0.; }
+        if fade_edges { ui.visuals_mut().clip_rect_margin = 0.; }
         if l.kind == "plain" {
             ui.label("Текст без синхронизации");
+            let mut edges = [0.; 2];
             let scroll = ScrollArea::vertical()
                 .id_salt(("plain", &l.track_id, now.attempt))
                 .show(ui, |ui| {
                     for line in l.lines.iter() {
-                        ui.label(RichText::new(line.text()).size(if focus { 22. * scale } else { 18. }).color(ink));
+                        let response = ui.label(RichText::new(line.text()).size(if focus { 22. * scale } else { 18. }).color(ink));
+                        if fade_edges { record_partial_lyric_edges(ui.clip_rect(), response.rect, &mut edges); }
                     }
                 });
-            if focus { focus_lyric_edges(ui, &scroll, scale, bg); }
+            if fade_edges { lyric_edges(ui, &scroll, rail_scale, bg, edges, in_dock); }
             return;
         }
         let follow = ui.id().with(("follow", &l.track_id, now.attempt));
@@ -1384,6 +1499,7 @@ impl App {
         }
         let paused = ui.data(|d| d.get_temp::<f64>(follow).unwrap_or_default() > clock);
         let edge = (ui.available_height() * 0.43).max(0.);
+        let mut edges = [0.; 2];
         let scroll = ScrollArea::vertical()
             .id_salt(("lyrics", &l.track_id, now.attempt))
             .show(ui, |ui| {
@@ -1411,6 +1527,7 @@ impl App {
                 let at = time + if running { 0.25 } else { 0. };
                 for (i, line) in l.lines.iter().enumerate() {
                     let active = at >= line.start() && at < line.end();
+                    let line_base = if at >= line.end() { hierarchy.past } else { hierarchy.future };
                     let emphasis = ui.ctx().animate_bool_with_time(
                         ui.id().with((&l.track_id, i)),
                         active,
@@ -1424,46 +1541,35 @@ impl App {
                             TextFormat {
                                 font_id: if focus {
                                     dock_font((if ui.available_width() >= 440. { 30. } else { 24. }) * scale, active)
-                                } else { FontId::proportional(25.) },
+                                } else if active { dock_font(25., true) } else { FontId::proportional(25.) },
                                 color,
                                 ..Default::default()
                             },
                         )
                     };
                     match line {
-                        ym_lyrics::Line::Gap { .. } => append("• • •", accent),
+                        ym_lyrics::Line::Gap { .. } => append("• • •", hierarchy.word(line_base, ink, bg, 1., 0., emphasis)),
                         ym_lyrics::Line::Words { w, .. } => {
                             for word in w {
-                                append(
-                                    &word.x,
-                                    muted.lerp_to_gamma(
-                                        muted
-                                            .lerp_to_gamma(
-                                                accent,
-                                                ((time - word.s + 0.08) / 0.16).clamp(0., 1.)
-                                                    as f32,
-                                            )
-                                            .lerp_to_gamma(
-                                                ink,
-                                                ((time - word.e) / 0.18).clamp(0., 1.) as f32,
-                                            ),
-                                        emphasis,
-                                    ),
-                                )
+                                let sung = ((time - word.s + 0.08) / 0.16).clamp(0., 1.) as f32;
+                                let done = ((time - word.e) / 0.18).clamp(0., 1.) as f32;
+                                let color = hierarchy.word(line_base, ink, bg, sung, done, emphasis);
+                                append(&word.x, color);
                             }
                         }
                     }
-                    let response = if focus {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.;
-                            ui.add_space(12. * scale);
-                            ui.add(Label::new(job).wrap().sense(Sense::click()))
-                        }).inner
-                    } else { ui.add(Label::new(job).sense(Sense::click())) };
-                    if focus && active {
+                    let response = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        ui.add_space(12. * rail_scale);
+                        ui.add(Label::new(job).wrap().sense(Sense::click()))
+                    }).inner;
+                    if fade_edges && !active {
+                        record_partial_lyric_edges(ui.clip_rect(), response.rect, &mut edges);
+                    }
+                    if active {
                         let r = response.rect;
-                        let mark = Rect::from_min_size(pos2(r.left() - 11. * scale, r.top() + 2.),
-                            vec2(3. * scale, (r.height() - 4.).max(4.)));
+                        let mark = Rect::from_min_size(pos2(r.left() - 11. * rail_scale, r.top() + 2.),
+                            vec2(3. * rail_scale, (r.height() - 4.).max(4.)));
                         ui.painter().rect_filled(mark, 2, accent);
                     }
                     if response.clicked() {
@@ -1485,7 +1591,7 @@ impl App {
                 }
                 ui.add_space(edge);
             });
-        if focus { focus_lyric_edges(ui, &scroll, scale, bg); }
+        if fade_edges { lyric_edges(ui, &scroll, rail_scale, bg, edges, in_dock); }
     }
     fn playing_cover(&mut self, ui: &mut Ui, now: &PlayerSnapshot, size: f32) -> Response {
         self.playing_cover_style(ui, now, size, false)
