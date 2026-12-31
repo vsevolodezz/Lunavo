@@ -44,7 +44,8 @@ class LyricLine(
 
 /** [kind]: word — известно время каждого слова, line — только строк (слова интерполированы). */
 @Serializable
-class Lyrics(val source: String = "", val kind: String = "", val lines: List<LyricLine> = emptyList(), val plainText: String = "") {
+data class Lyrics(val source: String = "", val kind: String = "", val lines: List<LyricLine> = emptyList(),
+                 val plainText: String = "", val credit: UnisonCredit? = null, val cacheRecording: String = "") {
     fun hasText() = lines.isNotEmpty() || plainText.isNotBlank()
 }
 
@@ -77,8 +78,10 @@ class LyricsSources(
     /** Токен Musixmatch живёт несколько часов — хранит его вызывающий. */
     private val loadMxmToken: () -> Pair<String?, Long>?,
     private val saveMxmToken: (String?, Long) -> Unit,
+    private val unisonEligible: Boolean = UNISON_ELIGIBLE,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val communityHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val currentCancellation = ThreadLocal<LyricsCancellation>()
 
     fun fetch(title: String, artist: String, album: String, duration: Float,
@@ -103,6 +106,22 @@ class LyricsSources(
             currentCancellation.get()?.check()
             errors += "$name: ${e.message}"
             null
+        }
+
+        fun additionalSources(): LyricsResult {
+            if (title.isBlank() || artist.isBlank() || !duration.isFinite() || duration <= 0f) return LyricsResult(null, errors)
+            val kugou = attempt("kugou") {
+                communityJson(communityUrl("Kugou", title, artist, album, duration))?.let {
+                    parseKugou(it, title, artist, album, duration)
+                }
+            }
+            if (kugou != null || !unisonEligible) return LyricsResult(kugou, errors)
+            val unison = attempt("unison") {
+                communityJson(communityUrl("Unison", title, artist, album, duration))?.let {
+                    parseUnison(it, title, artist, album, duration)
+                }
+            }
+            return LyricsResult(unison, errors)
         }
 
         // A replacement may have different timing/text. Its own explicit link first, then
@@ -132,7 +151,8 @@ class LyricsSources(
                 return LyricsResult(Lyrics("NetEase", "word", words), errors)
             val pairs = linesFromLrc(data.obj("lrc").text("lyric"))
             val lines = if (isPlaceholder(pairs.map { it.second })) emptyList() else buildFromTimedLines(pairs, duration)
-            return LyricsResult(lines.takeIf { it.isNotEmpty() }?.let { Lyrics("NetEase", "line", it) }, errors)
+            if (lines.isNotEmpty()) return LyricsResult(Lyrics("NetEase", "line", lines), errors)
+            return additionalSources()
         }
 
         // 1. NetEase YRC (по словам)
@@ -182,7 +202,24 @@ class LyricsSources(
             val lines = buildFromTimedLines(linesFromLrc(yandex), duration)
             if (lines.isNotEmpty()) return LyricsResult(Lyrics("Яндекс", "line", lines), errors)
         }
-        return LyricsResult(null, errors)
+        return additionalSources()
+    }
+
+    /** One bounded call per optional fallback. A 404 is a miss; outages/rate limits are not cached. */
+    private fun communityJson(url: String): JsonElement? {
+        val cancellation = currentCancellation.get()
+        val call = communityHttp.newCall(Request.Builder().url(url).header("Accept", "application/json").build())
+        try {
+            cancellation?.attach(call)
+            call.execute().use { response ->
+                if (response.code == 404) return null
+                if (!response.isSuccessful) throw HttpStatus(response.code)
+                val bytes = response.peekBody(COMMUNITY_MAX_BYTES + 1L).bytes()
+                if (bytes.size > COMMUNITY_MAX_BYTES) throw IOException("Oversized lyric response")
+                cancellation?.check()
+                return json.parseToJsonElement(bytes.toString(Charsets.UTF_8))
+            }
+        } finally { cancellation?.detach(call) }
     }
 
     // ── HTTP ─────────────────────────────────────────────────────────────────

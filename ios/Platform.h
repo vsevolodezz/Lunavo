@@ -143,6 +143,7 @@ __attribute__((objc_root_class))
 @end
 @interface NSHTTPURLResponse : NSURLResponse
 @property(readonly) NSInteger statusCode;
+- (NSString *)valueForHTTPHeaderField:(NSString *)field;
 @end
 @interface NSMutableURLRequest : NSObject
 + (id)requestWithURL:(NSURL *)url;

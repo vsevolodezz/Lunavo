@@ -3,6 +3,8 @@
 //! Цепочка источников (fetch): NetEase YRC (по словам) → Musixmatch richsync (по словам) → LRCLIB (строки)
 //! → Musixmatch subtitles → NetEase LRC → Яндекс LRC (последним). У построчных текстов время слов интерполируется.
 //! Формат результата и кэша (JSON) — байт-в-байт по ключам как в Python, поэтому старый кэш читается.
+mod additional;
+pub use additional::UnisonCredit;
 pub mod lrc;
 pub mod sources;
 pub mod text;
@@ -23,6 +25,8 @@ use crate::text::is_placeholder;
 /// 4 — Яндекс в конце цепочки; 5 — заглушки NetEase «текста нет» пропускаются;
 /// 6 — LRCLIB: нечёткое название и разметка, с которой согласно большинство записей
 pub const CACHE_VERSION: u32 = 6;
+// Invalidate only old misses when new sources are added; preserve successful offline cache.
+const NEGATIVE_CACHE_VERSION: u32 = 7;
 /// «Не найдено» перепроверяется через 6 часов
 pub const NOT_FOUND_TTL_SECS: u64 = 6 * 3600;
 /// Таймаут HTTP источников, с (2 повтора на 5xx/сеть с паузой 0,7·(n+1) с)
@@ -94,10 +98,12 @@ impl Line {
 pub struct LyricsResult {
     pub ok: bool,
     pub source: String,
+    pub unison_credit: Option<UnisonCredit>,
     pub kind: String,
     pub lines: Vec<Line>,
     pub error: Option<String>,
     pub details: Vec<String>,
+    pub negative_cache_version: u32,
 }
 
 impl LyricsResult {
@@ -106,7 +112,7 @@ impl LyricsResult {
     }
 
     pub fn not_found(details: Vec<String>) -> Self {
-        Self { ok: false, error: Some("not found".into()), details, ..Default::default() }
+        Self { ok: false, error: Some("not found".into()), details, negative_cache_version: NEGATIVE_CACHE_VERSION, ..Default::default() }
     }
 
     /// JSON как json.dumps(result, ensure_ascii=False) в Python (разделители ", " и ": ")
@@ -127,9 +133,11 @@ impl Serialize for LyricsResult {
             map.serialize_entry("source", &self.source)?;
             map.serialize_entry("kind", &self.kind)?;
             map.serialize_entry("lines", &self.lines)?;
+            if let Some(credit) = &self.unison_credit { map.serialize_entry("unison_credit", credit)?; }
         } else {
             map.serialize_entry("error", self.error.as_deref().unwrap_or("not found"))?;
             map.serialize_entry("details", &self.details)?;
+            if self.negative_cache_version != 0 { map.serialize_entry("negative_cache_version", &self.negative_cache_version)?; }
         }
         map.end()
     }
@@ -213,14 +221,20 @@ impl LyricsFetcher {
         self.cache_dir.join(cache_file_name(track_id))
     }
 
-    /// Свежая запись кэша: ok — навсегда, not found — пока младше NOT_FOUND_TTL_SECS.
+    /// Свежая запись кэша: ok — навсегда, Unison — 24 ч, not found — NOT_FOUND_TTL_SECS.
     pub async fn read_cache(&self, track_id: &str) -> Option<LyricsResult> {
         let path = self.cache_path(track_id);
         let raw = tokio::fs::read_to_string(&path).await.ok()?;
         let cached: LyricsResult = serde_json::from_str(&raw).ok()?;
-        if cached.ok {
-            return Some(cached);
+        let unison = cached.source == "Unison";
+        if unison {
+            // Recheck edits/removals after 24 h; no stale results, even offline.
+            let mtime = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
+            return additional::usable_unison_cache(&cached, SystemTime::now().duration_since(mtime).ok(), additional::UNISON_ELIGIBLE).then_some(cached);
         }
+        if cached.unison_credit.is_some() { return None; }
+        if cached.ok { return Some(cached); }
+        if cached.negative_cache_version != NEGATIVE_CACHE_VERSION { return None; }
         let mtime = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
         // mtime из будущего — тоже свежий, как в Python
         let age = SystemTime::now().duration_since(mtime).unwrap_or_default();
@@ -258,21 +272,38 @@ impl LyricsFetcher {
         plain_lines("lyrics.ovh", value["lyrics"].as_str()?)
     }
 
-    /// ok — навсегда, not found — NOT_FOUND_TTL_SECS по mtime. Найденное проходит add_gaps(lines, duration).
+    /// Кэш: ok — навсегда (Unison — 24 ч), not found — NOT_FOUND_TTL_SECS. Синхронный текст проходит add_gaps.
     /// Результат с непустым details (источник ответил ошибкой) не кэшируется. Запись — через .part + rename.
-    pub async fn fetch_cached(&self, query: &LyricsQuery, yandex: Option<YandexLrc>) -> LyricsResult {
+    pub async fn fetch_cached(&self, query: &LyricsQuery, yandex: Option<YandexLrc>, plain: Option<YandexLrc>) -> LyricsResult {
         if let Some(cached) = self.read_cache(&query.track_id).await {
             return cached;
         }
-        let mut result = self.fetch(query, "", yandex).await;
-        if result.ok {
+        let timed = tokio::time::timeout(Duration::from_secs(16), self.fetch(query, "", yandex)).await
+            .unwrap_or_else(|_| LyricsResult::not_found(vec!["timeout".into()]));
+        let mut result = self.finish_sources(query, timed, plain).await;
+        if result.ok && result.kind != "plain" {
             result.lines = add_gaps(std::mem::take(&mut result.lines), query.duration);
         }
         // Источник с ошибкой (503, таймаут) мог знать текст — такое «не найдено» не кэшируем
-        if (result.ok || result.details.is_empty())
+        let existing_plain = result.kind == "plain" && result.source != "Unison";
+        if !existing_plain && (result.ok || result.details.is_empty())
             && let Err(e) = self.write_cache(&query.track_id, &result).await
         {
             tracing::warn!("lyrics: кэш {} не записан: {e}", query.track_id);
+        }
+        result
+    }
+
+    async fn finish_sources(&self, query: &LyricsQuery, mut result: LyricsResult, plain: Option<YandexLrc>) -> LyricsResult {
+        if result.ok { return result; }
+        // Existing plain-text providers keep priority over the new community sources.
+        if let Some(hit) = self.plain_backup(query, plain).await { return hit; }
+        for (provider, unison) in [("Kugou", false), ("Unison", true)] {
+            match additional::lookup(&self.http, query, unison).await {
+                Ok(Some(hit)) => return hit,
+                Ok(None) => (),
+                Err(e) => result.details.push(format!("{provider}: {e}")),
+            }
         }
         result
     }
@@ -411,7 +442,7 @@ mod tests {
         );
         assert_eq!(
             LyricsResult::not_found(vec![]).to_python_json(),
-            r#"{"ok": false, "error": "not found", "details": []}"#
+            r#"{"ok": false, "error": "not found", "details": [], "negative_cache_version": 7}"#
         );
     }
 
@@ -439,6 +470,10 @@ mod tests {
         assert!(!dir.join(cache_file_name("1")).with_extension("part").exists());
 
         let nf = LyricsResult::not_found(vec![]);
+        let old_miss = r#"{"ok": false, "error": "not found", "details": []}"#;
+        tokio::fs::write(fetcher.cache_path("old-miss"), old_miss).await.unwrap();
+        assert!(fetcher.read_cache("old-miss").await.is_none());
+        assert_eq!(fetcher.read_cache("1").await, Some(sample()));
         fetcher.write_cache("2", &nf).await.unwrap();
         assert_eq!(fetcher.read_cache("2").await, Some(nf));
         // устаревшее «не найдено» перепроверяется
@@ -455,7 +490,22 @@ mod tests {
         let fetcher = LyricsFetcher::new(dir.clone());
         fetcher.write_cache("42", &sample()).await.unwrap();
         let query = LyricsQuery { track_id: "42".into(), title: "x".into(), ..Default::default() };
-        assert_eq!(fetcher.fetch_cached(&query, None).await, sample());
+        assert_eq!(fetcher.fetch_cached(&query, None, None).await, sample());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn existing_plain_before_community() {
+        use futures::FutureExt;
+        // Accidental external requests fail locally; no real songs or remote API calls.
+        let http = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap()).build().unwrap();
+        let dir = std::env::temp_dir().join(format!("ym-lyrics-priority-{}", std::process::id()));
+        let fetcher = LyricsFetcher::with_client(dir.clone(), http);
+        let query = LyricsQuery { title: "Synthetic track".into(), artist: "Fixture".into(), duration: 30., ..Default::default() };
+        let plain: YandexLrc = Arc::new(|| async { Ok(Some("fixture text".into())) }.boxed());
+        let hit = fetcher.finish_sources(&query, LyricsResult::not_found(vec![]), Some(plain.clone())).await;
+        assert_eq!((hit.source.as_str(), hit.kind.as_str(), hit.lines[0].text()), ("Яндекс", "plain", "fixture text".into()));
+        assert_eq!(fetcher.finish_sources(&query, sample(), Some(plain)).await, sample());
         let _ = std::fs::remove_dir_all(dir);
     }
 

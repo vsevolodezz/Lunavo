@@ -162,6 +162,7 @@ static NSString *esc(NSString *s) {
   return [s stringByAddingPercentEncodingWithAllowedCharacters:
                 [NSCharacterSet alphanumericCharacterSet]];
 }
+#import "ExtraLyricSources.h"
 static NSString *signData(NSString *s, NSString *key) {
   NSData *k = [key dataUsingEncoding:4], *d = [s dataUsingEncoding:4];
   unsigned char bytes[32];
@@ -303,14 +304,21 @@ enum { MaxS3Manifest = 16*1024*1024, MaxS3Lyrics = 1024*1024 };
 @interface S3CatalogRequest : NSObject <NSURLSessionDataDelegate> {
   NSMutableData *bytes;
   NSUInteger byteLimit,imageRedirects;
-  BOOL accepted,textOnly,imageOnly;
-  void (^done)(NSData *);
+  BOOL accepted,textOnly,imageOnly,conditional;
+  NSString *responseETag;
+  NSInteger responseCode;
+  void (^done)(NSData *,NSString *,BOOL);
 }
 - (NSURLSessionDataTask *)start:(NSURL *)url limit:(NSUInteger)limit accept:(NSString *)mime completion:(void (^)(NSData *))completion;
+- (NSURLSessionDataTask *)start:(NSURL *)url limit:(NSUInteger)limit accept:(NSString *)mime checking:(NSString *)etag completion:(void (^)(NSData *,NSString *,BOOL))completion;
 @end
 @implementation S3CatalogRequest
 - (NSURLSessionDataTask *)start:(NSURL *)url limit:(NSUInteger)limit accept:(NSString *)mime completion:(void (^)(NSData *))completion {
-  if(!LUNAVO_NETWORK_ENABLED){[[NSOperationQueue mainQueue] addOperationWithBlock:^{completion(nil);}];return nil;}
+  return [self start:url limit:limit accept:mime checking:nil completion:^(NSData *data,NSString *tag,BOOL unchanged){completion(data);}];
+}
+- (NSURLSessionDataTask *)start:(NSURL *)url limit:(NSUInteger)limit accept:(NSString *)mime checking:(NSString *)etag completion:(void (^)(NSData *,NSString *,BOOL))completion {
+  if(!LUNAVO_NETWORK_ENABLED){[[NSOperationQueue mainQueue] addOperationWithBlock:^{completion(nil,nil,0);}];return nil;}
+  etag=unisonETagValue(etag);conditional=etag!=nil;
   done=completion;byteLimit=limit;textOnly=[mime isEqualToString:@"text/plain"];imageOnly=[mime isEqualToString:@"image/*"];
   bytes=[NSMutableData new];
   NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -324,6 +332,7 @@ enum { MaxS3Manifest = 16*1024*1024, MaxS3Lyrics = 1024*1024 };
   NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:url];
   req.timeoutInterval=7;
   [req setValue:mime forHTTPHeaderField:@"Accept"];
+  if(conditional)[req setValue:etag forHTTPHeaderField:@"If-None-Match"];
   if([mime isEqualToString:@"application/vnd.github+json"])[req setValue:@"Lunavo-iOS/0.4.2" forHTTPHeaderField:@"User-Agent"];
   NSURLSessionDataTask *task=[session dataTaskWithRequest:req];
   [task resume];
@@ -343,10 +352,12 @@ enum { MaxS3Manifest = 16*1024*1024, MaxS3Lyrics = 1024*1024 };
     didReceiveResponse:(NSURLResponse *)response
     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
   long long size=response.expectedContentLength;
-  accepted=[response isKindOfClass:[NSHTTPURLResponse class]] &&
-      [(NSHTTPURLResponse*)response statusCode]==200 && (size<0||(unsigned long long)size<=byteLimit) &&
+  NSHTTPURLResponse *http=[response isKindOfClass:[NSHTTPURLResponse class]]?(NSHTTPURLResponse *)response:nil;
+  responseCode=http.statusCode;
+  responseETag=unisonETagValue([http valueForHTTPHeaderField:@"ETag"]);
+  accepted=lyricNotModified(conditional,responseCode,1,0)||(responseCode==200 && (size<0||(unsigned long long)size<=byteLimit) &&
       (!textOnly||s3TextMIME(s3ASCII(response.MIMEType.lowercaseString)))&&
-      (!imageOnly||[response.MIMEType.lowercaseString hasPrefix:@"image/"]);
+      (!imageOnly||[response.MIMEType.lowercaseString hasPrefix:@"image/"]));
   completionHandler(accepted ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
@@ -356,9 +367,9 @@ enum { MaxS3Manifest = 16*1024*1024, MaxS3Lyrics = 1024*1024 };
   [bytes appendData:data];
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-  void (^callback)(NSData *)=done; done=nil;
+  void (^callback)(NSData *,NSString *,BOOL)=done; done=nil;
   [session finishTasksAndInvalidate];
-  if(callback)callback(!error&&accepted?bytes:nil);
+  if(callback)callback(!error&&accepted&&responseCode==200?bytes:nil,responseETag,lyricNotModified(conditional,responseCode,accepted,error!=nil));
 }
 @end
 static NSTimer *visualTimer(double interval,void (^callback)(NSTimer *)) {
@@ -562,6 +573,8 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   UIButton *activeNav;
   MPMediaItemArtwork *artwork;
   NSString *lyricsSource;
+  NSDictionary *extraLyricCredits;
+  NSString *unisonETag,*unisonQuery;double unisonCheckedAt;
   NSInteger lyricGeneration, lyricMode;
   BOOL sourceFailure;
   LyricViewState lyricState;
@@ -877,13 +890,14 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (n == Queue && (page != Queue || restore))
     queueOffset=restore?clampListCursor(saved.cursor,queue.count):(index>0?(index/60)*60:0);
   if(n==PlaylistSongs&&restore)playlistOffset=clampListCursor(saved.cursor,playlistSongs.count);
+  BOOL openingLyrics=n==Lyrics&&page!=Lyrics;
   page = n;
   [self draw];
   // draw's ordinary same-screen retention does not cover a modal round trip.
   // Restore after the new body's content size and safe-area layout are set.
   if(restore&&body&&renderedPage==n)
     body.contentOffset=(CGPoint){0,clampScrollOffset(saved.offset,body.contentSize.height,body.bounds.size.height)};
-  if(page==Lyrics)[self maybeAutoFckLyrics];
+  if(page==Lyrics){[self maybeAutoFckLyrics];if(openingLyrics)[self refreshUnison:1];}
 }
 - (void)go:(NSInteger)n { [self go:n restoringPlayerScroll:0]; }
 - (void)tab:(UIButton *)b {
@@ -2024,7 +2038,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
         lyricsLoader.isAccessibilityElement=1;lyricsLoader.accessibilityLabel=@"Загружаем текст";
         [body addSubview:lyricsLoader];
       }else{
-        LyricsCardLayout g=lyricsCardLayout(w,h,canRetry);
+        BOOL genius=state==LyricMissing&&!localPlaybackPath.length&&[self geniusURL]!=nil;
+        LyricsCardLayout g=lyricsCardLayout(w,h,canRetry+genius);
         UIView *card=[UIView new];card.frame=R(g.x,g.y,g.w,g.h);
         card.backgroundColor=rgb(LunavoPanel);rounded(card,22);[body addSubview:card];
         UIView *tile=[UIView new];tile.frame=R((g.w-56)/2,22,56,56);
@@ -2037,6 +2052,11 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
           UIButton *retry=[self button:card rect:R((g.w-124)/2,140,124,44) title:@"Повторить"
              action:@selector(retryLyrics) fill:LunavoSecondaryPanel];
           retry.accessibilityLabel=@"Повторить поиск текста";
+        }
+        if(genius){
+          UIButton *search=[self button:card rect:R(12,canRetry?190:140,g.w-24,44) title:@"Найти на Genius"
+                                action:@selector(openGeniusLyrics) fill:LunavoAccentCard];
+          search.accessibilityLabel=@"Найти текст на сайте Genius";
         }
         pos=g.y+g.h;
       }
@@ -2066,6 +2086,17 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
             F(@"%@ · %@", clockText([times[i] doubleValue]), lines[i]);
       }
       pos += rowHeight + 22;
+    }
+    if(lines.count&&[lyricsSource isEqualToString:@"Kugou"]){
+      label(body,R(6,pos,w-12,32),@"Текст: Kugou · Better Lyrics",14,LunavoMutedInk);pos+=32;
+    }
+    if(lines.count&&[lyricsSource isEqualToString:@"Unison"]&&extraLyricCredits){
+      [self button:body rect:R(6,pos,w-12,44) title:@"Lyrics from Unison" action:@selector(openUnisonSong) fill:LunavoSecondaryPanel];pos+=50;
+      UIButton *contributor=[self button:body rect:R(6,pos,w-12,44) title:extraLyricCredits[@"credit"] action:@selector(openUnisonCurator) fill:LunavoSecondaryPanel];
+      contributor.titleLabel.numberOfLines=0;contributor.titleLabel.textAlignment=1;
+      double creditHeight=[contributor.titleLabel sizeThatFits:(CGSize){w-36,1000}].height+16;
+      contributor.frame=R(6,pos,w-12,creditHeight>44?creditHeight:44);
+      contributor.accessibilityLabel=F(@"Пользователь Unison · %@",extraLyricCredits[@"credit"]);pos+=contributor.frame.size.height+6;
     }
     if (times.count) {
       pos += h * 0.45;
@@ -2511,7 +2542,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVPlayerItemDidPlayToEndTimeNotification" object:nil];
   pendingEQ=nil;pendingURL=nil;mixReady=0;mixURL=nil;
   s3Playback=replaced=0;s3PlaybackDeadline=0;resumeSeconds=0;restoreEpoch=0;resumeID=nil;
-  times=lines=nil;lyricsSource=nil;lyricState=LyricSearching;loading=1;
+  times=lines=nil;lyricsSource=nil;extraLyricCredits=nil;unisonETag=unisonQuery=nil;lyricState=LyricSearching;loading=1;
   [self original];
 }
 - (void)resetS3AndContinue {
@@ -2622,7 +2653,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     self->lyricsTask=nil;self->s3LyricsLoading=0;
     NSString *raw=saynexDecodeText(data);
     if(!raw.length){[self fallbackAfterFck:@"Текст не найден"];return;}
-    self->lyricsSource=@"F#ck Censor";self->sourceFailure=0;
+    self->lyricsSource=@"F#ck Censor";self->sourceFailure=0;self->extraLyricCredits=nil;self->unisonETag=self->unisonQuery=nil;
     [self parseLyrics:raw];
     if(!self->lines.count){
       NSArray *all=[raw componentsSeparatedByString:@"\n"];
@@ -2913,7 +2944,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       [DEF setBool:0 forKey:@"fckCensor.v3"];
       [self cancelS3];[self cancelSave];s3Entries=s3TextEntries=nil;s3Fresh=s3Waiting=0;s3RefreshAt=0;
       s3Playback=0;s3PlaybackDeadline=0;s3LyricsURL=nil;s3MediaURL=nil;s3LyricsLoading=0;s3LyricsMessage=nil;s3AutoLyricsURL=nil;
-      lyricsSource=nil;lines=times=nil;lyricState=LyricIdle;
+      lyricsSource=nil;lines=times=nil;extraLyricCredits=nil;unisonETag=unisonQuery=nil;lyricState=LyricIdle;
       [self finishFade];
       [player pause];
       player = nil;
@@ -3678,7 +3709,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [streamTask cancel];
   [imageTask cancel];[self resetHighResCover];
   [lyricsTask cancel];
-  lyricGeneration++;
+  lyricGeneration++;extraLyricCredits=nil;unisonETag=unisonQuery=nil;
   if (!blending) {
     [self finishFade];
     [player pause];
@@ -4061,7 +4092,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVPlayerItemDidPlayToEndTimeNotification" object:nil];
   pendingEQ=nil;pendingURL=nil;player=outgoing=nil;mixReady=0;mixURL=nil;loading=0;
   s3Waiting=s3Playback=replaced=s3LyricsLoading=0;s3PlaybackDeadline=0;s3MediaURL=s3LyricsURL=s3AutoLyricsURL=nil;
-  lines=times=nil;lyricsSource=nil;lyricState=LyricIdle;localPlaybackPath=nil;
+  lines=times=nil;lyricsSource=nil;extraLyricCredits=nil;unisonETag=unisonQuery=nil;lyricState=LyricIdle;localPlaybackPath=nil;
   resumeID=track?sid(track):nil;resumeSeconds=saved>=0&&saved<86400?saved:0;restoreEpoch=0;
   [self commands:track!=nil];[self publishPlaybackInfo];
   if(track)[self notify:@"На паузе. Нажмите «Воспроизвести»."];[self draw];
@@ -4072,7 +4103,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 }
 - (void)audioForeground {
   audioInterruptionForeground(&audioInterruption,CACurrentMediaTime());
-  [self syncPlaybackControls];
+  [self syncPlaybackControls];[self refreshUnison:1];
 }
 - (void)acknowledgeSystemVolume {
   if(legacyVolumeGain>=1)return;
@@ -4140,7 +4171,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if(queueToastTitle.length&&CACurrentMediaTime()>=queueToastDeadline){
     queueToastTitle=queueToastTrack=nil;[self layoutQueueFeedback];
   }
-  [self refreshS3];[self checkForUpdate];
+  [self refreshS3];[self checkForUpdate];[self refreshUnison:0];
   if(audioInterruptionRecover(&audioInterruption,[UIApplication sharedApplication].applicationState==0,CACurrentMediaTime())){
     interruptionPreviousMessage=nil;[self pausePlayback:@"На паузе" cancelResume:1];
   }
@@ -4201,7 +4232,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       [player pause];
       player = nil;
       replaced=0;s3Playback=0;s3PlaybackDeadline=0;s3LyricsURL=nil;s3MediaURL=nil;s3LyricsLoading=0;s3LyricsMessage=nil;s3AutoLyricsURL=nil;
-      lyricsTask=nil;times=lines=nil;lyricsSource=nil;lyricState=LyricSearching;
+      lyricsTask=nil;times=lines=nil;lyricsSource=nil;extraLyricCredits=nil;unisonETag=unisonQuery=nil;lyricState=LyricSearching;
       localPlaybackPath=nil;
       loading=1;
       mixReady=0;mixURL=nil;
@@ -4396,8 +4427,57 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [self draw];
   if(s3Playback)[self maybeAutoFckLyrics];else [self loadLyrics];
 }
+- (NSURL *)geniusURL {
+  return geniusLyricsURL(lyricTrackTitle(track),lyricString(get(arr(get(track,@"artists")).firstObject,@"name")));
+}
+- (void)openGeniusLyrics {
+  NSURL *url=[self geniusURL];
+  if(page==Lyrics&&lyricState==LyricMissing&&!loading&&!localPlaybackPath.length&&!lines.count&&url)
+    [[UIApplication sharedApplication] openURL:url options:[NSDictionary new] completionHandler:nil];
+}
+- (void)openUnisonCredit:(NSString *)creditKey {
+  if(unisonLyricsEnabled&&page==Lyrics&&lines.count&&[lyricsSource isEqualToString:@"Unison"]&&extraLyricCredits[creditKey])
+    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:extraLyricCredits[creditKey]] options:[NSDictionary new] completionHandler:nil];
+}
+- (void)openUnisonSong {[self openUnisonCredit:@"songURL"];}
+- (void)openUnisonCurator {[self openUnisonCredit:@"curatorURL"];}
+- (void)refreshUnison:(BOOL)opening {
+  if(!unisonLyricsEnabled||page!=Lyrics||!player||lyricsTask||localPlaybackPath.length||
+     [UIApplication sharedApplication].applicationState!=0||!lines.count||
+     ![lyricsSource isEqualToString:@"Unison"]||!extraLyricCredits||
+     !unisonRefreshDue(opening,CACurrentMediaTime(),unisonCheckedAt))return;
+  [self lookupExtraLyrics:1];
+}
+- (void)lookupExtraLyrics:(BOOL)unison {
+  if(lyricMode!=Automatic||localPlaybackPath.length||(unison&&!unisonLyricsEnabled)){[self missingLyrics];return;}
+  NSString *title=lyricTrackTitle(track),*artist=lyricString(get(arr(get(track,@"artists")).firstObject,@"name"));
+  if(unison)artist=trimText(artists(track));
+  NSString *album=lyricString(get(arr(get(track,@"albums")).firstObject,@"title"));
+  double d=itemSeconds(player);if(!(d>0))d=str(get(track,@"durationMs")).doubleValue/1000;
+  NSURL *url=extraLyricsURL(unison,title,artist,album,d);
+  if(!url){[self missingLyrics];return;}
+  NSInteger generation=lyricGeneration,trackEpoch=epoch;
+  BOOL refreshing=unison&&[lyricsSource isEqualToString:@"Unison"]&&lines.count&&extraLyricCredits;
+  NSString *etag=refreshing&&[unisonQuery isEqualToString:url.absoluteString]?unisonETag:nil;
+  lyricsTask=[[S3CatalogRequest new] start:url limit:256*1024 accept:@"application/json" checking:etag completion:^(NSData *data,NSString *newETag,BOOL unchanged){
+    if(generation!=self->lyricGeneration||trackEpoch!=self->epoch||self->localPlaybackPath.length)return;
+    if(unchanged&&refreshing){self->lyricsTask=nil;self->unisonCheckedAt=CACurrentMediaTime();return;}
+    NSDictionary *entry=externalLyricResult(json(data),unison,title,artist,album,d);
+    if(entry){
+      self->extraLyricCredits=unison?entry:nil;self->unisonETag=unison?newETag:nil;self->unisonQuery=unison?url.absoluteString:nil;self->unisonCheckedAt=CACurrentMediaTime();
+      self->lyricsSource=unison?@"Unison":@"Kugou";
+      if([entry[@"format"] isEqualToString:@"plain"]){
+        self->lines=[entry[@"raw"] componentsSeparatedByString:@"\n"];self->times=nil;
+        self->lyricsTask=nil;self->lyricState=LyricFound;if(self->page==Lyrics)[self draw];return;
+      }
+      [self parseLyrics:entry[@"raw"]];if(self->lines.count)return;
+    }
+    if(!unison&&unisonLyricsEnabled)[self lookupExtraLyrics:1];
+    else [self missingLyrics];
+  }];
+}
 - (void)missingLyrics {
-  lyricsTask=nil;times=lines=nil;lyricsSource=nil;lyricState=LyricMissing;
+  lyricsTask=nil;times=lines=nil;lyricsSource=nil;extraLyricCredits=nil;unisonETag=unisonQuery=nil;lyricState=LyricMissing;
   if(page==Lyrics)[self draw];
 }
 - (void)fallbackLyrics {
@@ -4407,7 +4487,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     [self lookupLRCLIB];
 }
 - (void)lookupLRCLIB {
-  NSString *title = trimText(str(get(track, @"title")));
+  NSString *title = lyricTrackTitle(track);
   NSString *artist = str(get(arr(get(track, @"artists")).firstObject, @"name"));
   if (!title.length || !artist.length) {
     if (allowYandex(replaced, lyricMode))
@@ -4476,7 +4556,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if (allowYandex(replaced, lyricMode))
       [self requestLyrics:0];
     else
-      [self missingLyrics];
+      [self lookupExtraLyrics:0];
     return;
   }
   lyricsSource = @"Текст · LRCLIB";
@@ -4542,7 +4622,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   });
 }
 - (void)loadLyrics {
-  lyricMode=Automatic;s3LyricsURL=nil;s3LyricsLoading=0;
+  lyricMode=Automatic;s3LyricsURL=nil;s3LyricsLoading=0;extraLyricCredits=nil;unisonETag=unisonQuery=nil;
   [lyricsTask cancel];
   lyricGeneration++;
   sourceFailure = 0;
@@ -4575,7 +4655,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
           if (timed)
             [self fallbackLyrics];
           else
-            [self missingLyrics];
+            [self lookupExtraLyrics:0];
           return;
         }
         self->lyricsTask = fetch(url, nil, nil, ^(NSData *bytes) {
@@ -4596,7 +4676,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
             self->lines =
                 raw.length ? [raw componentsSeparatedByString:@"\n"] : nil;
             if(self->lines.count){self->lyricsTask=nil;self->lyricState=LyricFound;if(self->page==Lyrics)[self draw];}
-            else [self missingLyrics];
+            else [self lookupExtraLyrics:0];
           }
         });
       });

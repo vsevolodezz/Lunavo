@@ -29,8 +29,8 @@ android {
         applicationId = "app.lunavo.android"
         minSdk = 33
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.4.5"
+        versionCode = 29
+        versionName = "0.4.6"
         ymValues.forEach { (name, value) ->
             // Invalid or absent debug configuration stays empty; never substitute production values.
             buildConfigField("String", name, javaLiteral(if (missingYmVariables.isEmpty()) value else ""))

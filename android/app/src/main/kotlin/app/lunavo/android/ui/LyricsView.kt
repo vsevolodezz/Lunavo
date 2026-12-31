@@ -28,6 +28,10 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +78,8 @@ import app.lunavo.android.lyrics.Lyrics
 import app.lunavo.android.lyrics.LyricsState
 import app.lunavo.android.lyrics.LyricsQuery
 import app.lunavo.android.lyrics.LyricsMode
+import app.lunavo.android.lyrics.UnisonCredit
+import app.lunavo.android.lyrics.geniusSearchUrl
 import app.lunavo.android.playback.PlayerConnection
 import kotlin.math.PI
 import kotlin.math.abs
@@ -135,14 +141,17 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
                             itemsIndexed(plainLines) { _, line ->
                                 Text(line, Modifier.fillMaxWidth().padding(8.dp), style = MaterialTheme.typography.bodyLarge)
                             }
+                            lyrics.credit?.let { credit -> item { LyricsCredits(credit) } }
                         }
                     }
                 }
             }
-            result is LyricsState.Missing && result.query == query -> EmptyState(
-                icon = "lyrics", title = "Текст не найден", text = "", shape = Shapes.Flower6,
-                actionText = "Повторить", onAction = { request(true) },
-            )
+            result is LyricsState.Missing && result.query == query -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                EmptyState(icon = "lyrics", title = "Текст не найден", shape = Shapes.Flower6,
+                    actionText = "Повторить", onAction = { request(true) })
+                val title = if (track.version.isBlank()) track.title else "${track.title} (${track.version})"
+                geniusSearchUrl(title, track.artists)?.let { LyricsLink("Найти на Genius", it) }
+            }
             else -> LoadingIndicator(Modifier.size(56.dp))
         }
     }
@@ -236,7 +245,28 @@ private fun SyncedLyrics(lyrics: Lyrics, player: PlayerConnection, playing: Bool
                 )
             }
         }
+        lyrics.credit?.let { credit -> item { LyricsCredits(credit) } }
+        if (lyrics.source == "Kugou") item { LyricsLink("Kugou · Better Lyrics", "https://docs.betterlyrics.org/docs/providers") }
     }
+}
+
+@Composable
+private fun LyricsCredits(credit: UnisonCredit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        LyricsLink("Lyrics from Unison", credit.songUrl)
+        LyricsLink(credit.name, credit.curatorUrl)
+    }
+}
+
+@Composable
+private fun LyricsLink(label: String, url: String) {
+    val handler = LocalUriHandler.current
+    val context = LocalContext.current
+    TextButton(onClick = {
+        runCatching { handler.openUri(url) }.onFailure {
+            Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
+        }
+    }) { Text(label) }
 }
 
 /**

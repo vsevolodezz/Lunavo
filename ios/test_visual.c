@@ -157,6 +157,8 @@ int main(void){
     assert(card.x>=0&&card.y>=0&&card.x+card.w<=w&&card.y+card.h<=h);
     assert(card.w>=124+20&&140+44+22<=card.h);
     assert(fabs(2*card.y+card.h-h)<.00001);
+    LyricsCardLayout pair=lyricsCardLayout(w,h,2);
+    assert(pair.y>=0&&pair.h>=190+44+16&&(pair.y+pair.h<=h||pair.y==0));
     LyricsCardLayout small=lyricsCardLayout(w,h,0);
     assert(small.y>=0&&small.y+small.h<=h&&88+48<=small.h);
   }

@@ -18,11 +18,9 @@ struct TrackMetadataRow {
 }
 impl TrackMetadataRow {
     fn new(row: Rect, title_width: f32, badge_width: Option<f32>, time_width: Option<f32>) -> Self {
-        // Three independent lines for replacements; ordinary tracks retain a
-        // centered two-line block. The title always begins right after the cover.
+        // The middle line is optional; switching tracks must not move title or seek bar.
         let badge_width = badge_width.filter(|w| *w <= row.width());
-        let block_height = if badge_width.is_some() { 52. } else { 37. };
-        let top = row.center().y - block_height / 2.;
+        let top = row.center().y - 26.;
         let time_width = time_width.filter(|_| row.width() > 235.);
         let time_space = time_width.map_or(0., |w| w + 2. * METADATA_GAP);
         let available = (row.width() - time_space).max(0.);
@@ -33,7 +31,7 @@ impl TrackMetadataRow {
         let time = time_width.map(|w| Rect::from_min_size(
             pos2(row.right() - w, top), vec2(w, title.height())));
         let progress = Rect::from_min_size(
-            pos2(row.left() + 2., badge.unwrap_or(title).bottom() + 1.),
+            pos2(row.left() + 2., row.center().y + 10.),
             vec2((row.width() - 4.).max(0.), 16.));
         Self { title, badge, time, progress }
     }
@@ -188,6 +186,8 @@ fn track_metadata_puts_status_below_title_and_progress_below_status() {
                     let meta = TrackMetadataRow::new(row, title_width,
                         replaced.then_some(60.), timed.then_some(66.));
                     assert_eq!(meta.title.left(), row.left());
+                    assert_eq!(meta.title.top(), row.top() + 1.);
+                    assert_eq!(meta.progress.bottom(), row.bottom() - 1.);
                     assert!(row.contains_rect(meta.title) && row.contains_rect(meta.progress));
                     assert!(meta.title.width() <= title_width);
                     let badge_expected = replaced && width >= 60.;
@@ -378,6 +378,31 @@ fn lyrics_message(
         Ok => None,
     }
 }
+fn can_search_genius(same: bool, status: ym_services::LyricsStatus, empty: bool) -> bool {
+    use ym_services::LyricsStatus::*;
+    same && empty && matches!(status, NotFound | Error | Ok)
+}
+
+fn genius_search(title: &str, artist: &str) -> Option<reqwest::Url> {
+    if title.trim().is_empty() || artist.trim().is_empty() { return None; }
+    reqwest::Url::parse_with_params("https://genius.com/search", &[("q", format!("{} {}", artist.trim(), title.trim()))]).ok()
+}
+
+#[test]
+fn genius_search_is_one_encoded_query() {
+    let url = genius_search("Проверка (live) #2", "A & B").unwrap();
+    assert_eq!(url.host_str(), Some("genius.com"));
+    assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("q".into(), "A & B Проверка (live) #2".into())]);
+    assert!(url.fragment().is_none());
+    assert!(genius_search("", "A").is_none());
+    use ym_services::LyricsStatus::*;
+    assert!(can_search_genius(true, Error, true));
+    assert!(can_search_genius(true, NotFound, true));
+    assert!(!can_search_genius(true, Loading, true));
+    assert!(!can_search_genius(false, Error, true));
+    assert!(!can_search_genius(true, Ok, false));
+}
+
 fn luminance(color: Color32) -> f32 {
     let c = Rgba::from(color);
     0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
@@ -1232,9 +1257,22 @@ impl App {
                 }
                 ui.colored_label(ink, message);
             });
+            if can_search_genius(same, l.status, l.lines.is_empty())
+                && let Some(track) = &now.track
+                && let Some(url) = genius_search(&ym_services::lyrics::query_for(track).title, &track.artists) {
+                ui.hyperlink_to("Найти на Genius", url.as_str());
+            }
             return;
         }
-        if !l.source.is_empty() {
+        if let Some(credit) = &l.unison_credit {
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("Lyrics from Unison", credit.song_url());
+                ui.label("·");
+                ui.hyperlink_to(&credit.display_name, credit.curator_url());
+            });
+        } else if l.source == "Kugou" {
+            ui.hyperlink_to("Kugou · Better Lyrics", "https://docs.betterlyrics.org/docs/providers");
+        } else if !l.source.is_empty() {
             ui.colored_label(muted, l.source);
         }
         if l.kind == "plain" {

@@ -60,6 +60,7 @@ pub struct LyricsSnapshot {
     pub status: LyricsStatus,
     /// "NetEase" | "Musixmatch" | "LRCLIB" | "Яндекс" | ""
     pub source: String,
+    pub unison_credit: Option<ym_lyrics::UnisonCredit>,
     /// "word" | "line" | ""
     pub kind: String,
     pub lines: Arc<Vec<Line>>,
@@ -182,10 +183,7 @@ impl LyricsService {
         let plain = self.auth.client().map(|c| yandex_source(c, track_id.clone(), LyricsFormat::Text));
         let fetcher = self.fetcher.clone();
         let task = self.rt.spawn(async move {
-            let timed = tokio::time::timeout(std::time::Duration::from_secs(16), fetcher.fetch_cached(&query, yandex)).await
-                .unwrap_or_else(|_| LyricsResult::not_found(vec!["timeout".into()]));
-            if timed.ok { return timed; }
-            fetcher.plain_backup(&query, plain).await.unwrap_or(timed)
+            fetcher.fetch_cached(&query, yandex, plain).await
         });
         *lock(&self.pending) = Some(task.abort_handle());
         let me = self.clone();
@@ -214,6 +212,7 @@ impl LyricsService {
             track_id,
             status,
             source: result.source,
+            unison_credit: result.unison_credit,
             kind: result.kind,
             lines: Arc::new(result.lines),
         });

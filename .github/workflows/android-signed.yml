@@ -7,12 +7,12 @@ on:
         description: Expected APK versionName (X.Y.Z)
         required: true
         type: string
-        default: '0.4.5'
+        default: '0.4.6'
       version_code:
         description: Expected APK versionCode (increase with each update)
         required: true
         type: string
-        default: '28'
+        default: '29'
 
   workflow_call:
     inputs:

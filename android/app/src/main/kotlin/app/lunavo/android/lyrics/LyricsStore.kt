@@ -64,7 +64,7 @@ class LyricsStore(
         _state.value = LyricsState.Loading(query)
         job = scope.launch {
             delay(DEBOUNCE_MS)
-            val result = withContext(Dispatchers.IO) { fetch(track, query, stop, direct) }
+            val result = withContext(Dispatchers.IO) { fetch(track, query, stop, force, direct) }
             // A late provider response never publishes into another track, recording or screen.
             if (current != query || cancellation !== stop) return@launch
             _state.value = result.lyrics?.let { LyricsState.Found(query, it) } ?: LyricsState.Missing(query)
@@ -72,16 +72,26 @@ class LyricsStore(
         }
     }
 
-    private fun fetch(track: Track, query: LyricsQuery, stop: LyricsCancellation, direct: () -> String?): LyricsResult {
+    private fun fetch(track: Track, query: LyricsQuery, stop: LyricsCancellation, force: Boolean, direct: () -> String?): LyricsResult {
         stop.check()
         // Never persist owner-library text or reuse an ordinary disk cache for a replacement.
         val file = if (query.mode == LyricsMode.Normal) File(dir, sha1("$CACHE_VERSION|${track.id}") + ".json") else null
+        val title = if (track.version.isEmpty()) track.title else "${track.title} (${track.version})"
+        val recording = sha1(communityUrl("Kugou", title, track.artists, track.album, query.durationMs / 1000f))
         if (file != null) try {
             val cached = json.decodeFromString(Lyrics.serializer(), file.readText())
-            if (cached.hasText()) return LyricsResult(cached, emptyList())
-            if (System.currentTimeMillis() - file.lastModified() < NOT_FOUND_TTL_MS) return LyricsResult(null, emptyList())
+            val age = System.currentTimeMillis() - file.lastModified()
+            if (cached.hasText() && cached.canReadCache(age, recording, force)) return LyricsResult(cached, emptyList())
+            if (!force && cached.source == MISS_MARKER && cached.cacheRecording == recording &&
+                age in 0 until NOT_FOUND_TTL_MS) return LyricsResult(null, emptyList())
+            // Expired/disabled/forced community entries are never served stale. A subsequent miss
+            // (including a rights-holder takedown) must not leave the old text usable from disk.
+            if (cached.source == "Unison" || cached.source == "Kugou" || cached.credit != null) {
+                stop.check()
+                file.delete()
+            }
         } catch (_: Exception) { /* absent or damaged cache */ }
-        val title = if (track.version.isEmpty()) track.title else "${track.title} (${track.version})"
+        stop.check()
         val found = sources.fetch(title, track.artists, track.album, query.durationMs / 1000f,
             mode = query.mode, direct = direct, cancellation = stop) {
             // This callback is reachable only from the normal provider route.
@@ -89,12 +99,19 @@ class LyricsStore(
         }
         stop.check()
         val lyrics = found.lyrics?.let { result ->
-            if (result.lines.isEmpty()) result else Lyrics(result.source, result.kind, addGaps(result.lines), result.plainText)
+            result.copy(
+                lines = if (result.lines.isEmpty()) result.lines else addGaps(result.lines),
+                cacheRecording = if (result.source == "Kugou" || result.source == "Unison") recording else "",
+            )
         }
         if (file != null && (lyrics != null || found.details.isEmpty())) {
             runCatching {
-                val part = File(dir, file.name + ".part")
-                part.writeText(json.encodeToString(Lyrics.serializer(), lyrics ?: Lyrics())); part.renameTo(file)
+                val part = File.createTempFile(file.name, ".part", dir)
+                try {
+                    part.writeText(json.encodeToString(Lyrics.serializer(), lyrics ?: Lyrics(source = MISS_MARKER, cacheRecording = recording)))
+                    stop.check()
+                    part.renameTo(file)
+                } finally { part.delete() }
             }
         }
         return LyricsResult(lyrics, found.details)
@@ -104,6 +121,7 @@ class LyricsStore(
     private companion object {
         const val TAG = "Lunavo"
         const val CACHE_VERSION = 3
+        const val MISS_MARKER = "miss:community-2"
         const val NOT_FOUND_TTL_MS = 6 * 3600_000L
         const val DEBOUNCE_MS = 350L
     }

@@ -41,6 +41,8 @@ jobs:
           clang -Wall -Werror -O2 ios/test_playback_quality.c -o /tmp/lunavo-quality && /tmp/lunavo-quality
           clang -Wall -Werror -O2 ios/test_track_actions_policy.c -o /tmp/lunavo-track-policy && /tmp/lunavo-track-policy
           clang -Wall -Werror -O2 ios/test_wave_history.c -o /tmp/lunavo-wave-history && /tmp/lunavo-wave-history
+      - run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_extra_lyrics.m -o /tmp/lunavo-extra-lyrics && /tmp/lunavo-extra-lyrics
+      - run: clang -Wall -Werror -fobjc-arc -DLUNAVO_UNISON_ENABLED=0 -framework Foundation ios/test_extra_lyrics.m -o /tmp/lunavo-extra-lyrics-disabled && /tmp/lunavo-extra-lyrics-disabled
       - run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_track_actions_model.m -o /tmp/lunavo-track-model && /tmp/lunavo-track-model
       - run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_saynex_catalog.m -o /tmp/lunavo-catalog && /tmp/lunavo-catalog
       - run: clang -Wall -Werror -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO ios/test_cover_decode.m -o /tmp/lunavo-cover && /tmp/lunavo-cover

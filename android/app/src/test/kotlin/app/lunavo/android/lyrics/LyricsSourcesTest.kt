@@ -65,12 +65,16 @@ class LyricsSourcesTest {
     }
 
     private fun mockedSources(requests: MutableList<String>, lrclibHit: Boolean = false, neteaseHit: Boolean = false,
-                              cancellation: LyricsCancellation? = null): LyricsSources {
+                              cancellation: LyricsCancellation? = null, kugouCode: Int = 404, kugouBody: String = "{}",
+                              unisonCode: Int = 404, unisonBody: String = "{}", unisonEligible: Boolean = UNISON_ELIGIBLE,
+                              cancelAt: String? = null): LyricsSources {
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request(); val key = req.url.host + req.url.encodedPath
             requests += key
-            cancellation?.cancel()
+            if (cancelAt == null || cancelAt == key) cancellation?.cancel()
             val json = when (key) {
+                "api.betterlyrics.org/kugou/getLyrics" -> kugouBody
+                "unison.betterlyrics.org/lyrics" -> unisonBody
                 "lrclib.net/api/get" -> if (lrclibHit) """{"syncedLyrics":"[00:01.00]synthetic line"}""" else "{}"
                 "lrclib.net/api/search" -> "[]"
                 "music.163.com/api/cloudsearch/pc" -> if (neteaseHit)
@@ -78,10 +82,14 @@ class LyricsSourcesTest {
                 "interface3.music.163.com/eapi/song/lyric/v1" -> """{"lrc":{"lyric":"[00:01.00]synthetic line"}}"""
                 else -> error("Unexpected test provider: $key")
             }
-            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(when (req.url.host) {
+                "api.betterlyrics.org" -> kugouCode
+                "unison.betterlyrics.org" -> unisonCode
+                else -> 200
+            }).message("OK")
                 .body(json.toResponseBody()).build()
         }.build()
-        return LyricsSources(http, { null to Long.MAX_VALUE }, { _, _ -> })
+        return LyricsSources(http, { null to Long.MAX_VALUE }, { _, _ -> }, unisonEligible)
     }
 
     @Test fun replacementDirectTextPreventsOtherProviderCalls() {
@@ -119,6 +127,72 @@ class LyricsSourcesTest {
         val result = sources.fetch("Fixture", "Example", "", 60f, LyricsMode.Normal) { called = true; "[00:01.00]synthetic line" }
         assertTrue(called)
         assertEquals("Яндекс", result.lyrics?.source)
+    }
+
+    @Test fun kugouPrecedesUnisonForBothModesButNeverMakesAMissFromAnOutage() {
+        val body = """{"provider":"kugou","lyrics":"[00:01.00]fixture alpha"}"""
+        for (mode in LyricsMode.entries) {
+            val requests = mutableListOf<String>()
+            val hit = mockedSources(requests, kugouCode = 200, kugouBody = body)
+                .fetch("Fixture", "Example", "", 60f, mode) { assertEquals(LyricsMode.Normal, mode); null }
+            assertEquals("Kugou", hit.lyrics?.source)
+            assertEquals("api.betterlyrics.org/kugou/getLyrics", requests.last())
+            assertFalse(requests.any { "unison" in it })
+        }
+        for ((code, bodyText) in listOf(429 to "retry", 503 to "busy", 200 to "malformed", 200 to "a".repeat(COMMUNITY_MAX_BYTES + 1))) {
+            val requests = mutableListOf<String>()
+            val miss = mockedSources(requests, kugouCode = code, kugouBody = bodyText)
+                .fetch("Fixture", "Example", "", 60f, LyricsMode.Replacement) { error("Yandex forbidden") }
+            assertNull(miss.lyrics)
+            assertTrue(miss.details.any { it.startsWith("kugou:") })
+            assertEquals(1, requests.count { "api.betterlyrics" in it })
+        }
+    }
+
+    @Test fun unisonIsLastFallbackAndCreditsAreRequired() {
+        val body = """{"success":true,"data":{"videoId":"fixture_ID","song":"Fixture","artist":"Example","album":"QA","duration":60,"format":"lrc","lyrics":"[00:02.30]fixture beta","submitter":{"keyId":"fixture-key","displayName":"Fixture curator"}}}"""
+        for (mode in LyricsMode.entries) {
+            val requests = mutableListOf<String>()
+            val hit = mockedSources(requests, unisonCode = 200, unisonBody = body)
+                .fetch("Fixture", "Example", "QA", 60f, mode) { assertEquals(LyricsMode.Normal, mode); null }
+            assertEquals("Unison", hit.lyrics?.source)
+            assertEquals("Fixture curator", hit.lyrics?.credit?.name)
+            assertEquals(listOf("api.betterlyrics.org/kugou/getLyrics", "unison.betterlyrics.org/lyrics"), requests.takeLast(2))
+        }
+        val requests = mutableListOf<String>()
+        val disabled = mockedSources(requests, unisonCode = 200, unisonBody = body, unisonEligible = false)
+            .fetch("Fixture", "Example", "QA", 60f, LyricsMode.Replacement) { error("Yandex forbidden") }
+        assertNull(disabled.lyrics)
+        assertFalse(requests.any { "unison" in it })
+        val noCredit = mockedSources(mutableListOf(), unisonCode = 200, unisonBody = body.replace("Fixture curator", ""))
+            .fetch("Fixture", "Example", "QA", 60f, LyricsMode.Replacement) { error("Yandex forbidden") }
+        assertNull(noCredit.lyrics)
+        for ((code, bodyText) in listOf(429 to "retry", 503 to "busy", 200 to """{"success":false}""")) {
+            val outage = mockedSources(mutableListOf(), unisonCode = code, unisonBody = bodyText)
+                .fetch("Fixture", "Example", "QA", 60f, LyricsMode.Replacement) { error("Yandex forbidden") }
+            assertNull(outage.lyrics)
+            assertTrue(outage.details.any { it.startsWith("unison:") })
+        }
+        val removed = mockedSources(mutableListOf(), unisonCode = 404)
+            .fetch("Fixture", "Example", "QA", 60f, LyricsMode.Replacement) { error("Yandex forbidden") }
+        assertNull(removed.lyrics)
+        assertTrue(removed.details.isEmpty())
+    }
+
+    @Test fun cancellationDuringCommunityLookupCannotContinueOrPublish() {
+        for (provider in listOf("api.betterlyrics.org/kugou/getLyrics", "unison.betterlyrics.org/lyrics")) {
+            val requests = mutableListOf<String>()
+            val cancellation = LyricsCancellation()
+            try {
+                mockedSources(requests, cancellation = cancellation, cancelAt = provider)
+                    .fetch("Fixture", "Example", "QA", 60f, LyricsMode.Replacement, cancellation = cancellation) {
+                        error("Yandex forbidden")
+                    }
+                error("Expected cancellation")
+            } catch (_: CancellationException) {
+                assertEquals(provider, requests.last())
+            }
+        }
     }
 
     @Test fun cancelStopsProviderChain() {

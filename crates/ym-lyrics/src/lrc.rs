@@ -35,7 +35,8 @@ pub fn lines_from_lrc(lrc: &str) -> Vec<(f64, String)> {
         let text = LRC_WORD_TAG.replace_all(py_strip(&text), "");
         let text = py_strip(&text);
         for (m, s) in stamps {
-            out.push(((m * 60) as f64 + s, text.to_owned()));
+            if !(0.0..60.0).contains(&s) { continue; }
+            out.push((m as f64 * 60. + s, text.to_owned()));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
