@@ -524,9 +524,8 @@ fn readable(color: Color32, bg: Color32) -> Color32 {
 struct FocusLyricColors {
     past: Color32,
     future: Color32,
-    active: Color32,
+    pending: Color32,
     highlight: Color32,
-    active_min: f32,
 }
 
 fn lyric_contrast_toward(color: Color32, ink: Color32, bg: Color32, minimum: f32) -> Color32 {
@@ -540,25 +539,37 @@ fn lyric_contrast_toward(color: Color32, ink: Color32, bg: Color32, minimum: f32
 fn focus_lyric_colors(bg: Color32, ink: Color32, accent: Color32) -> FocusLyricColors {
     let high = contrast(ink, bg);
     let room = (high - 4.5).max(0.);
-    // Use contrast, not fixed opacity: dark, light and artwork-derived colors
-    // must keep the same past < upcoming < active hierarchy.
+    // Distinguish past and upcoming lines without obscuring their text.
     let past = lyric_contrast_toward(bg, ink, bg, 4.5 + 0.20 * room);
     let future = lyric_contrast_toward(bg, ink, bg, 4.5 + 0.52 * room);
-    let active_min = (4.5 + 0.86 * room).max(7.).min(high);
-    let active = lyric_contrast_toward(bg, ink, bg, active_min);
-    let highlight = lyric_contrast_toward(accent, ink, bg, active_min);
-    FocusLyricColors { past, future, active, highlight, active_min }
+    // Within the active line: upcoming words remain muted; the current word
+    // is the theme accent; finished words use the full foreground. Bring the
+    // accent into the middle contrast range, even when it is monochrome ink.
+    let pending = lyric_contrast_toward(bg, ink, bg, 4.5 + 0.30 * room);
+    let current_min = (contrast(pending, bg) * high).sqrt().max(7.).min(high);
+    let accent = lyric_contrast_toward(accent, ink, bg, current_min);
+    let highlight = (0..=128)
+        .map(|step| bg.lerp_to_gamma(accent, step as f32 / 128.))
+        .find(|color| contrast(*color, bg) >= current_min)
+        .unwrap_or(accent);
+    FocusLyricColors { past, future, pending, highlight }
 }
 
 impl FocusLyricColors {
     fn word(self, base: Color32, ink: Color32, bg: Color32, sung: f32, done: f32, emphasis: f32) -> Color32 {
         if emphasis <= 0. { return base; }
-        // Mixing two hue colors in gamma space can reduce contrast, even if
-        // both endpoints passed. Enforce the interpolated contrast floor too.
-        let word = self.active.lerp_to_gamma(self.highlight, sung).lerp_to_gamma(ink, done);
-        let word = lyric_contrast_toward(word, ink, bg, self.active_min);
-        let base_contrast = contrast(base, bg);
-        let minimum = base_contrast + (self.active_min - base_contrast).max(0.) * emphasis;
+        // Preserve the original word timing/transition, but do not brighten
+        // unsung words to the current-word floor. Gamma blending can lower
+        // contrast, so interpolate the minimum along the same progression.
+        let word = self.pending.lerp_to_gamma(self.highlight, sung).lerp_to_gamma(ink, done);
+        let upcoming = contrast(self.pending, bg);
+        let current = contrast(self.highlight, bg);
+        let completed = contrast(ink, bg);
+        let sung_min = upcoming + (current - upcoming) * sung;
+        let word_min = sung_min + (completed - sung_min) * done;
+        let word = lyric_contrast_toward(word, ink, bg, word_min);
+        let base_min = contrast(base, bg);
+        let minimum = base_min + (word_min - base_min) * emphasis;
         lyric_contrast_toward(base.lerp_to_gamma(word, emphasis), ink, bg, minimum)
     }
 }
@@ -605,23 +616,31 @@ fn desktop_lyric_hierarchy_keeps_dark_light_artwork_and_dock_palettes_legible() 
                     let c = focus_lyric_colors(bg, ink, accent);
                     let past = contrast(c.past, bg);
                     let next = contrast(c.future, bg);
+                    let pending = contrast(c.pending, bg);
+                    let current = contrast(c.highlight, bg);
                     let high = contrast(ink, bg);
-                    assert!(past >= 4.5 && next >= past && contrast(c.active, bg) >= c.active_min);
-                    if high >= 9. { assert!(next >= past * 1.15 && c.active_min >= next && c.active_min >= 7.); }
-                    // Focus covers its art-derived backdrop with two overlays,
-                    // allowing at most roughly 7.3% artwork contribution.
+                    assert!(past >= 4.5 && next >= pending && pending >= past && current >= pending && high >= current);
+                    // The middle word must differ from both unsung and done,
+                    // including monochrome schemes where hue cannot help.
+                    if high >= 9. { assert!(next >= past * 1.15 && current >= pending * 1.15 && high >= current * 1.10, "{theme} {variant} {seed:08x}, bg={bg:?}, past={past}, future={next}, pending={pending}, current={current}, ink={high}"); }
+                    assert_eq!(c.word(c.future, ink, bg, 0., 0., 1.), c.pending);
+                    assert_eq!(c.word(c.future, ink, bg, 1., 0., 1.), c.highlight);
+                    assert_eq!(c.word(c.future, ink, bg, 1., 1., 1.), ink);
+                    // The two focus overlays allow about 7.3% artwork tint.
                     for art in [Color32::BLACK, Color32::WHITE] {
                         let ambient = bg.lerp_to_gamma(art, if bg == p.bg { 0.073 } else { 0. });
-                        assert!(contrast(c.past, ambient) >= 4.5 && contrast(c.future, ambient) >= 4.5);
-                        assert!(contrast(c.active, ambient) >= 7. && contrast(c.highlight, ambient) >= 7.);
+                        assert!(contrast(c.past, ambient) >= 4.5 && contrast(c.future, ambient) >= 4.5 && contrast(c.pending, ambient) >= 4.5);
+                        assert!(contrast(ink, ambient) >= 7. && contrast(c.highlight, ambient) >= 7.);
                     }
                     for base in [c.past, c.future] {
                         for sung in [0., 0.25, 0.5, 0.75, 1.] {
                             for done in [0., 0.5, 1.] {
                                 for emphasis in [0., 0.25, 0.5, 0.75, 1.] {
-                                    let ratio = contrast(c.word(base, ink, bg, sung, done, emphasis), bg);
-                                    assert!(ratio >= 4.5, "{theme} {seed:08x}: {ratio}");
-                                    if emphasis == 1. { assert!(ratio + 0.01 >= c.active_min); }
+                                    let foreground = c.word(base, ink, bg, sung, done, emphasis);
+                                    for art in [Color32::BLACK, Color32::WHITE] {
+                                        let ambient = bg.lerp_to_gamma(art, if bg == p.bg { 0.073 } else { 0. });
+                                        assert!(contrast(foreground, ambient) >= 4.5, "{theme} {seed:08x}");
+                                    }
                                 }
                             }
                         }
@@ -1407,7 +1426,7 @@ impl App {
                 l.lines = Arc::new(
                     [
                         "Проверка читаемости предыдущей строки",
-                        "Подсветка текущей строки",
+                        "Свет внутри каждого слова",
                         "Следующая строка текста",
                     ]
                     .into_iter()
@@ -1417,12 +1436,18 @@ impl App {
                         ym_lyrics::Line::Words {
                             t,
                             e: t + 4.,
-                            w: vec![ym_lyrics::Word {
-                                x: x.into(),
-                                s: t,
-                                e: t + 4.,
-                                p: None,
-                            }],
+                            w: if i == 1 {
+                                // At the smoke position (87 s) two words have
+                                // finished, the third is current and the fourth
+                                // has not started. No external lyric content.
+                                [("Свет ", 0., 0.35), ("внутри ", 0.35, 0.72),
+                                 ("каждого ", 0.72, 1.65), ("слова", 1.65, 4.)]
+                                    .into_iter().map(|(x, a, b)| ym_lyrics::Word {
+                                        x: x.into(), s: t + a, e: t + b, p: None,
+                                    }).collect()
+                            } else { vec![ym_lyrics::Word {
+                                x: x.into(), s: t, e: t + 4., p: None,
+                            }] },
                             i: false,
                         }
                     })
