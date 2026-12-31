@@ -123,7 +123,12 @@ impl App {
                 self.s.player.next();
             }
         }
-        if toggle_icon(ui, "lyrics", "Текст песни · Ctrl+L", self.page == Page::Lyrics) {
+        let selected = self.page == Page::Lyrics;
+        let lyrics = ui.add_sized([32.,32.], Button::new(symbol("lyrics", 21.)
+            .color(if selected { self.p.on } else { self.p.ink }))
+            .frame(selected).fill(if selected { self.p.accent } else { Color32::TRANSPARENT }).corner_radius(16));
+        lyrics.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, "Текст песни"));
+        if lyrics.on_hover_text("Текст песни · Ctrl+L").clicked() {
             if self.page == Page::Lyrics {
                 if self.history.last().is_some_and(|(p, _, _)| *p == Page::Playing) { self.back() }
                 else { self.push_page(Page::Playing) }
@@ -157,7 +162,8 @@ impl App {
         ui.painter().text(times.left_center(), Align2::LEFT_CENTER, clock(now.position_ms), dock_font(12., false), muted);
         ui.painter().text(times.right_center(), Align2::RIGHT_CENTER, clock(now.duration_ms), dock_font(12., false), muted);
         ui.add_space(2.);
-        ui.horizontal(|ui| {
+        // Reserve the large play button's height before placing shuffle/previous.
+        ui.allocate_ui_with_layout(vec2(w, 46.), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.;
             self.controls(ui, now, true);
             if w >= 330. {
