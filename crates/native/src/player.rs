@@ -1,10 +1,34 @@
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[path = "windows_player.rs"]
 mod windows_player;
 use super::*;
 use std::f32::consts::TAU;
 
 fn focus_cover_radius(size: f32) -> u8 { (size * 0.068).clamp(7., 42.) as u8 }
+fn focus_lyric_edges(ui: &Ui, scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>, scale: f32, bg: Color32) {
+    let rect = scroll.inner_rect.intersect(ui.clip_rect());
+    let fade = (24. * scale).min(rect.height() * 0.18);
+    if fade <= 0. || !rect.is_positive() { return; }
+    let above = scroll.state.offset.y > 0.5;
+    let below = scroll.state.offset.y + scroll.inner_rect.height() + 0.5 < scroll.content_size.y;
+    for (show, y, inner) in [
+        (above, rect.top(), rect.top() + fade),
+        (below, rect.bottom(), rect.bottom() - fade),
+    ] {
+        if !show { continue; }
+        let mut mesh = eframe::egui::Mesh::default();
+        for (x, y, color) in [
+            (rect.left(), y, bg),
+            (rect.right(), y, bg),
+            (rect.right(), inner, Color32::TRANSPARENT),
+            (rect.left(), inner, Color32::TRANSPARENT),
+        ] { mesh.colored_vertex(pos2(x, y), color); }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(Shape::mesh(mesh));
+    }
+}
+
 
 const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензуры";
 
@@ -16,6 +40,7 @@ const DOCK_COVER_GAP: f32 = 10.;
 const MINI_TRANSPORT_HEIGHT: f32 = 48.;
 const VOLUME_FIXED_WIDTH: f32 = CONTROL_SIZE + 48. + 2. * CONTROL_GAP;
 const METADATA_GAP: f32 = 6.;
+const LYRICS_SHORTCUT_HINT: &str = if cfg!(target_os = "macos") { "Текст песни · Cmd+L" } else { "Текст песни · Ctrl+L" };
 
 struct TrackMetadataRow {
     title: Rect,
@@ -841,7 +866,7 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 return;
             }
-            if cfg!(windows) && matches!(self.page, Page::Playing | Page::Lyrics) {
+            if cfg!(any(windows, target_os = "macos")) && matches!(self.page, Page::Playing | Page::Lyrics) {
                 self.back()
             } else if self.dock.take().is_none() {
                 self.back()
@@ -989,7 +1014,7 @@ impl App {
                     self.s.library.toggle_like(t.clone());
                 }
             }
-            if icon(&mut actions, "lyrics", if cfg!(target_os = "macos") { "Текст песни · Cmd+L" } else { "Текст песни · Ctrl+L" }) {
+            if icon(&mut actions, "lyrics", LYRICS_SHORTCUT_HINT) {
                 self.go(Page::Lyrics)
             }
             if icon(&mut actions, "queue_music", "Открыть очередь воспроизведения") {
@@ -1331,15 +1356,19 @@ impl App {
         } else if !l.source.is_empty() {
             ui.colored_label(muted, l.source);
         }
+        // ScrollArea normally paints beyond its viewport by clip_rect_margin;
+        // a focus fade must start at the actual clipping boundary.
+        if focus { ui.visuals_mut().clip_rect_margin = 0.; }
         if l.kind == "plain" {
             ui.label("Текст без синхронизации");
-            ScrollArea::vertical()
+            let scroll = ScrollArea::vertical()
                 .id_salt(("plain", &l.track_id, now.attempt))
                 .show(ui, |ui| {
                     for line in l.lines.iter() {
                         ui.label(RichText::new(line.text()).size(if focus { 22. * scale } else { 18. }).color(ink));
                     }
                 });
+            if focus { focus_lyric_edges(ui, &scroll, scale, bg); }
             return;
         }
         let follow = ui.id().with(("follow", &l.track_id, now.attempt));
@@ -1355,7 +1384,7 @@ impl App {
         }
         let paused = ui.data(|d| d.get_temp::<f64>(follow).unwrap_or_default() > clock);
         let edge = (ui.available_height() * 0.43).max(0.);
-        ScrollArea::vertical()
+        let scroll = ScrollArea::vertical()
             .id_salt(("lyrics", &l.track_id, now.attempt))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = if focus { 18. * scale } else { 16. };
@@ -1456,6 +1485,7 @@ impl App {
                 }
                 ui.add_space(edge);
             });
+        if focus { focus_lyric_edges(ui, &scroll, scale, bg); }
     }
     fn playing_cover(&mut self, ui: &mut Ui, now: &PlayerSnapshot, size: f32) -> Response {
         self.playing_cover_style(ui, now, size, false)

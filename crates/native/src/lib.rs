@@ -307,7 +307,7 @@ impl App {
     fn go(&mut self, page: Page) {
         if self.wide
             && matches!(page, Page::Queue | Page::Lyrics)
-            && !(cfg!(windows) && self.page == Page::Playing)
+            && !(cfg!(any(windows, target_os = "macos")) && self.page == Page::Playing)
             && !matches!(self.page, Page::Queue | Page::Lyrics | Page::Mini)
         {
             self.dock = if self.dock == Some(page) {
@@ -612,14 +612,14 @@ impl eframe::App for App {
             now.playing = true;
             now.position_ms = 87000;
             now.duration_ms = 212000;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(path) = std::env::var_os("LUNAVO_SMOKE_COVER").map(std::path::PathBuf::from) {
                 if path.is_absolute() && path.is_file() {
                     now.cover_file = path.to_string_lossy().into_owned();
                 }
             }
             if std::env::args().nth(2).as_deref() == Some("dock")
-                || (cfg!(windows) && std::env::args().nth(2).as_deref() == Some("playing")) {
+                || (cfg!(any(windows, target_os = "macos")) && std::env::args().nth(2).as_deref() == Some("playing")) {
                 now.codec = "S3".into();
             }
         }
@@ -719,7 +719,7 @@ impl eframe::App for App {
             return;
         }
         self.wide = size.x >= 1100.;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let focus = matches!(self.page, Page::Playing | Page::Lyrics);
             let reveal = ctx.animate_bool_with_time(Id::new("focus-reveal"), focus, if calm { 0. } else { 0.18 });
@@ -836,7 +836,7 @@ impl eframe::App for App {
                             if icon(ui, "close", "Закрыть панель") {
                                 self.dock = None;
                             }
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             if page == Page::Lyrics && icon(ui, "expand_content", "Развернуть текст песни") {
                                 self.dock = None;
                                 self.push_page(Page::Lyrics);

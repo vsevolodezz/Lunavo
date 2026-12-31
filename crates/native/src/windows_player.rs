@@ -1,4 +1,4 @@
-// Full-window Windows player preview. Library, mini-player and side-dock keep their layouts.
+// Shared full-window desktop player. Library, mini-player and side-dock keep their layouts.
 use super::*;
 
 struct FocusLayout {
@@ -11,20 +11,28 @@ struct FocusLayout {
 
 impl FocusLayout {
     // All values are logical points; egui supplies the actual monitor DPI.
-    // Cap the whole stage, not just the artwork, so the controls cannot drift apart.
+    // Fill normal displays, but keep the stage bounded by height on ultrawide monitors.
     fn stage(bounds: Rect) -> (Rect, f32) {
         let w = bounds.width();
         let h = bounds.height();
         let wide = w >= 670.;
-        let scale = if wide { (w / 800.).min(h / 500.).clamp(0.75, 2.5) }
+        let scale = if wide { (w / 800.).min(h / 500.).clamp(0.75, 3.) }
                     else { (w / 390.).min(h / 420.).clamp(0.75, 1.15) };
-        let width = if wide { w.min(870. * scale) } else { w };
-        let height = h.min(540. * scale);
+        let width = if wide {
+            let usable = if w >= 1000. { w * 0.94 } else { w };
+            usable.min((h * 1.96 + 80. * scale).max(870. * scale))
+        } else { w };
+        let height = h.min(if wide { 620. * scale } else { 540. * scale });
         (Rect::from_center_size(bounds.center(), vec2(width, height)), scale)
     }
 
+    #[cfg(test)]
     fn new(bounds: Rect, lyrics: bool) -> Self {
-        let (bounds, mut scale) = Self::stage(bounds);
+        let (stage, scale) = Self::stage(bounds);
+        Self::within_stage(stage, scale, lyrics)
+    }
+
+    fn within_stage(bounds: Rect, mut scale: f32, lyrics: bool) -> Self {
         let w = bounds.width();
         let h = bounds.height();
         let wide = w >= 615.;
@@ -32,11 +40,11 @@ impl FocusLayout {
         let r = |x, y, w: f32, h: f32| Rect::from_min_size(
             bounds.min + vec2(x, y), vec2(w.max(0.), h.max(0.)));
         let side_by_side = wide && !lyrics;
-        let cover_side = if side_by_side { (w * 0.40).min(h - 12.).min(350. * scale) } else { 0. };
-        let control_w = if side_by_side { w - cover_side - gap } else { w };
+        let cover_side = if side_by_side { (w * 0.40).min(h * 0.86) } else { 0. };
+        let control_w = if side_by_side { (w - cover_side - gap).min(640. * scale) } else { w };
         if side_by_side { scale = scale.min(control_w / 380.); }
         let split = control_w < 365. * scale;
-        let inline_volume = lyrics && control_w >= 640. * scale;
+        let inline_volume = lyrics && control_w >= 720. * scale;
         let control_h = (if inline_volume { 99. } else if split { 174. } else { 136. }) * scale;
         if side_by_side {
             let meta_h = (112. * scale).min((h - control_h - 12. * scale).max(56.));
@@ -49,7 +57,7 @@ impl FocusLayout {
         let transport = r(0., h - control_h, w, control_h);
         let room = h - control_h - gap;
         if lyrics && wide {
-            let side = (0.25 * w).min(248. * scale).min((room - 94. * scale).max(40.));
+            let side = (0.25 * w).min(310. * scale).min((room - 94. * scale).max(40.));
             let top = ((room - side - 94. * scale) * 0.5).max(0.);
             return Self { cover: r(0., top, side, side), meta: r(0., top + side + 8. * scale, side, 86. * scale),
                 lyrics: Some(r(side + gap, 0., w - side - gap, room)), transport, scale };
@@ -109,6 +117,7 @@ impl App {
         if h >= 74. {
             ui.add_space(3. * scale);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5. * scale;
                 if now.codec == "S3" && !now.buffering && now.error_text.is_empty() {
                     let fill = self.p.bg.lerp_to_gamma(self.p.accent, 0.16);
                     Frame::new().fill(fill).corner_radius((12. * scale) as u8).inner_margin(Margin::symmetric((9. * scale) as i8, (3. * scale) as i8))
@@ -116,6 +125,9 @@ impl App {
                         .response.on_hover_text(REPLACEMENT_TOOLTIP);
                 } else if !now.codec.is_empty() && now.codec != "S3" {
                     ui.label(RichText::new(&now.codec).size(12. * scale).color(muted));
+                    if !t.album.is_empty() && !t.album_id.is_empty() {
+                        ui.label(RichText::new("·").size(13. * scale).color(muted));
+                    }
                 }
                 if !t.album.is_empty() && !t.album_id.is_empty() {
                     if ui.add(Label::new(RichText::new(&t.album).size(13. * scale).color(muted)).truncate()
@@ -148,7 +160,7 @@ impl App {
             .color(if selected { self.p.on } else { self.p.ink }))
             .frame(selected).fill(if selected { self.p.accent } else { Color32::TRANSPARENT }).corner_radius((12. * scale) as u8));
         lyrics.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, "Текст песни"));
-        if lyrics.on_hover_text("Текст песни · Ctrl+L").clicked() {
+        if lyrics.on_hover_text(LYRICS_SHORTCUT_HINT).clicked() {
             if self.page == Page::Lyrics {
                 if self.history.last().is_some_and(|(p, _, _)| *p == Page::Playing) { self.back() }
                 else { self.push_page(Page::Playing) }
@@ -163,7 +175,7 @@ impl App {
     fn focus_transport(&mut self, ui: &mut Ui, now: &PlayerSnapshot, scale: f32, lyrics: bool) {
         let w = ui.available_width();
         let split = w < 365. * scale;
-        let inline_volume = lyrics && w >= 640. * scale;
+        let inline_volume = lyrics && w >= 720. * scale;
         ui.spacing_mut().item_spacing.y = 3. * scale;
         self.seek_bar_scaled(ui, now, scale, |painter, p, r, fraction, phase| {
             let r = r.shrink2(vec2(5. * scale, 0.));
@@ -189,7 +201,9 @@ impl App {
         ui.painter().text(times.right_center(), Align2::RIGHT_CENTER, clock(now.duration_ms), dock_font(13. * scale, false), muted);
         ui.add_space(5. * scale);
         ui.allocate_ui_with_layout(vec2(w, 52. * scale), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3. * scale;
+            let reserve = if inline_volume { (220. + VOLUME_FIXED_WIDTH + 12.) * scale } else { 0. };
+            let extra = (w - reserve - 365. * scale).max(0.);
+            ui.spacing_mut().item_spacing.x = 3. * scale + (extra / 16.).min(8. * scale);
             self.controls_scaled(ui, now, true, scale);
             if !split {
                 ui.add_space(3. * scale);
@@ -198,7 +212,7 @@ impl App {
                 self.focus_actions(ui, now, scale);
             }
             if inline_volume {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.volume_scaled(ui, now, 154. * scale, scale, true));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.volume_scaled(ui, now, 220. * scale, scale, true));
             }
         });
         if split {
@@ -206,7 +220,7 @@ impl App {
         }
         if !inline_volume {
             ui.add_space(3. * scale);
-            ui.horizontal(|ui| self.volume_scaled(ui, now, (w - VOLUME_FIXED_WIDTH * scale).min(230. * scale), scale, true));
+            ui.horizontal(|ui| self.volume_scaled(ui, now, (w - VOLUME_FIXED_WIDTH * scale).min(290. * scale), scale, true));
         }
     }
 
@@ -221,9 +235,9 @@ impl App {
                     ui.painter().rect_filled(bg, 0, self.p.bg.gamma_multiply(0.78));
                 }
                 ui.set_opacity(0.45 + 0.55 * reveal);
-                let (stage, header_scale) = FocusLayout::stage(ui.available_rect_before_wrap());
+                let (stage, scale) = FocusLayout::stage(ui.available_rect_before_wrap());
                 let header_w = stage.width();
-                let header_scale = header_scale.clamp(1., 1.55);
+                let header_scale = scale.clamp(1., 1.55);
                 ui.add_space((stage.top() - ui.available_rect_before_wrap().top()).max(0.));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
@@ -261,8 +275,10 @@ impl App {
                 let mut bounds = ui.available_rect_before_wrap();
                 bounds.min.y += 6. + 6. * (1. - reveal);
                 bounds.max.y = bounds.max.y.min(stage.bottom());
+                bounds.min.x = stage.left();
+                bounds.max.x = stage.right();
                 if bounds.height() < 150. { return; }
-                let layout = FocusLayout::new(bounds, lyrics);
+                let layout = FocusLayout::within_stage(bounds, scale, lyrics);
                 self.request_cover(cover_target(layout.cover.width(), ctx.pixels_per_point(), ui.input(|i| i.max_texture_side)));
                 let mut cover = cell(ui, "focus-art", layout.cover);
                 cover.vertical_centered(|ui| {
@@ -314,14 +330,28 @@ fn desktop_focus_scales_from_hd_to_4k_without_stretching_controls() {
     for dpi in [1., 1.25, 1.5, 2.] {
         for (w, h) in [(1920., 1080.), (2560., 1440.), (3840., 2160.)] {
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(w / dpi - 48., h / dpi - 104.));
+            let (stage, _) = FocusLayout::stage(bounds);
+            assert!(stage.width() * dpi >= 0.86 * w && stage.width() * dpi <= 0.95 * w + 0.1);
             let l = FocusLayout::new(bounds, false);
-            assert!(l.scale >= 0.8 && l.scale <= 2.5);
-            assert!(l.cover.width() <= 875. && bounds.contains_rect(l.cover));
-            assert!(l.transport.width() <= 500. * l.scale);
+            assert!(l.scale >= 0.8 && l.scale <= 3.);
+            assert!(l.cover.width() <= bounds.height() * 0.86 + 0.1 && bounds.contains_rect(l.cover));
+            assert!(l.transport.width() <= 640. * l.scale + 0.1);
             assert!(l.transport.width() >= 365. * l.scale);
             assert!(l.transport.height() >= 136. * l.scale - 0.1);
             assert!(focus_cover_radius(l.cover.width()) <= 42);
             assert!((l.cover.center().y - (l.meta.union(l.transport)).center().y).abs() <= 1.);
         }
+    }
+}
+
+
+#[test]
+fn ultrawide_focus_caps_stage_by_height_and_keeps_side_margins_symmetric() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(5120. / dpi - 48., 1440. / dpi - 104.));
+        let (stage, scale) = FocusLayout::stage(bounds);
+        assert!(stage.width() < bounds.width() * 0.75);
+        assert!(stage.width() <= bounds.height() * 1.96 + 80. * scale + 0.1);
+        assert!((stage.left() - bounds.left() - (bounds.right() - stage.right())).abs() < 0.1);
     }
 }
