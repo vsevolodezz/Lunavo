@@ -93,42 +93,49 @@ pub fn heart(liked: bool, size: f32) -> RichText {
     }
 }
 pub fn icon(ui: &mut Ui, name: &str, hint: &str) -> bool {
+    icon_scaled(ui, name, hint, 1.)
+}
+pub fn icon_scaled(ui: &mut Ui, name: &str, hint: &str, scale: f32) -> bool {
     if matches!(name, "skip_previous" | "skip_next") {
-        let (r, response) = ui.allocate_exact_size(vec2(32., 32.), Sense::click());
+        let (r, response) = ui.allocate_exact_size(Vec2::splat(32. * scale), Sense::click());
         let c = r.center();
         let dir = if name == "skip_previous" { -1. } else { 1. };
         let color = ui.visuals().text_color();
         if response.hovered() || response.has_focus() {
             ui.painter()
-                .circle_filled(c, 16., color.gamma_multiply(0.14));
+                .circle_filled(c, 16. * scale, color.gamma_multiply(0.14));
         }
         ui.painter().add(Shape::convex_polygon(
             vec![
-                c + vec2(-6. * dir, -7.),
-                c + vec2(4. * dir, 0.),
-                c + vec2(-6. * dir, 7.),
+                c + vec2(-6. * dir, -7.) * scale,
+                c + vec2(4. * dir, 0.) * scale,
+                c + vec2(-6. * dir, 7.) * scale,
             ],
             color,
             Stroke::NONE,
         ));
         ui.painter().rect_filled(
-            Rect::from_center_size(c + vec2(6. * dir, 0.), vec2(2.5, 14.)),
+            Rect::from_center_size(c + vec2(6. * dir, 0.) * scale, vec2(2.5, 14.) * scale),
             1.,
             color,
         );
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
         return response.on_hover_text(hint).clicked();
     }
-    let response = ui.add_sized([32., 32.], Button::new(symbol(name, 21.)).frame(false));
+    let response = ui.add_sized(Vec2::splat(32. * scale), Button::new(symbol(name, 21. * scale)).frame(false));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
     response.on_hover_text(hint).clicked()
 }
 
 pub fn toggle_icon(ui: &mut Ui, name: &str, hint: &str, selected: bool) -> bool {
+    toggle_icon_scaled(ui, name, hint, selected, 1.)
+}
+pub fn toggle_icon_scaled(ui: &mut Ui, name: &str, hint: &str, selected: bool, scale: f32) -> bool {
     ui.add_sized(
-        [32., 32.],
-        Button::new(symbol(name, 21.))
+        Vec2::splat(32. * scale),
+        Button::new(symbol(name, 21. * scale))
             .frame(selected)
-            .corner_radius(16)
+            .corner_radius((16. * scale) as u8)
             .stroke(Stroke::NONE)
             .selected(selected),
     )
@@ -354,28 +361,28 @@ pub fn bloom(ui: &mut Ui, center: Pos2, r: f32, color: Color32, phase: f32) {
     ui.painter()
         .add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
-pub fn play_button(ui: &mut Ui, playing: bool, p: Palette) -> bool {
-    let (rect, res) = ui.allocate_exact_size(Vec2::splat(46.), Sense::click());
-    ui.painter().circle_filled(rect.center(), if res.hovered() { 24. } else { 22. }, p.accent);
+pub fn play_button_scaled(ui: &mut Ui, playing: bool, p: Palette, scale: f32) -> bool {
+    let (rect, res) = ui.allocate_exact_size(Vec2::splat(46. * scale), Sense::click());
+    ui.painter().circle_filled(rect.center(), (if res.hovered() { 24. } else { 22. }) * scale, p.accent);
     let c = rect.center();
     if playing {
         for dx in [-4., 4.] {
             ui.painter().rect_filled(
-                Rect::from_center_size(c + vec2(dx, 0.), vec2(4.5, 16.)),
+                Rect::from_center_size(c + vec2(dx, 0.) * scale, vec2(4.5, 16.) * scale),
                 2.,
                 p.on,
             );
         }
     } else {
         ui.painter().add(Shape::convex_polygon(
-            vec![c + vec2(-5., -9.), c + vec2(9., 0.), c + vec2(-5., 9.)],
+            vec![c + vec2(-5., -9.) * scale, c + vec2(9., 0.) * scale, c + vec2(-5., 9.) * scale],
             p.on,
             Stroke::NONE,
         ));
     }
     res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, if playing { "Пауза" } else { "Пуск" }));
     if res.has_focus() {
-        ui.painter().circle_stroke(c, 24., Stroke::new(1.5_f32, p.ink));
+        ui.painter().circle_stroke(c, 24. * scale, Stroke::new(1.5_f32, p.ink));
     }
     res.on_hover_text("Пуск / пауза").clicked()
 }
@@ -611,6 +618,10 @@ impl Art {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette) -> Response {
+        self.draw_rounded(ui, key, size, p, cover_radius(size))
+    }
+
+    pub fn draw_rounded(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette, radius: u8) -> Response {
         let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
         if ui.is_rect_visible(rect) {
             if key != self.current && key.starts_with("https://") {
@@ -635,7 +646,6 @@ impl Art {
                     self.load(key, false);
                 }
             }
-            let radius = cover_radius(size);
             let tex = self.textures.get(key).and_then(|t| t.as_ref())
                 .or_else(|| if key == self.current { self.preview.as_ref() } else { None });
             if let Some(tex) = tex {

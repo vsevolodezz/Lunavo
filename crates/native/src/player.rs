@@ -4,6 +4,8 @@ mod windows_player;
 use super::*;
 use std::f32::consts::TAU;
 
+fn focus_cover_radius(size: f32) -> u8 { (size * 0.068).clamp(7., 42.) as u8 }
+
 const REPLACEMENT_TOOLTIP: &str = "Играет версия без цензуры";
 
 const CONTROL_GAP: f32 = 4.;
@@ -851,8 +853,12 @@ impl App {
     }
     fn seek_bar(&self, ui: &mut Ui, now: &PlayerSnapshot,
         paint: impl FnOnce(&Painter, Palette, Rect, f32, f32)) {
+        self.seek_bar_scaled(ui, now, 1., paint);
+    }
+    fn seek_bar_scaled(&self, ui: &mut Ui, now: &PlayerSnapshot, scale: f32,
+        paint: impl FnOnce(&Painter, Palette, Rect, f32, f32)) {
         let (r, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 16.), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), 16. * scale), Sense::click_and_drag());
         let width = r.width().max(1.);
         let pointer = response.interact_pointer_pos()
             .map(|pos| ((pos.x - r.left()) / width).clamp(0., 1.));
@@ -888,9 +894,12 @@ impl App {
         }
     }
     fn controls(&mut self, ui: &mut Ui, now: &PlayerSnapshot, full: bool) {
+        self.controls_scaled(ui, now, full, 1.);
+    }
+    fn controls_scaled(&mut self, ui: &mut Ui, now: &PlayerSnapshot, full: bool, scale: f32) {
         let p = self.s.player.clone();
         if full
-            && toggle_icon(
+            && toggle_icon_scaled(
                 ui,
                 "shuffle",
                 if now.shuffle {
@@ -898,26 +907,27 @@ impl App {
                 } else {
                     "Перемешать"
                 },
-                now.shuffle,
+                now.shuffle, scale,
             )
         {
             p.set_shuffle(!now.shuffle)
         }
-        if icon(ui, "skip_previous", "Предыдущий") {
+        if icon_scaled(ui, "skip_previous", "Предыдущий", scale) {
             p.previous()
         }
-        if play_button(ui, now.playing, self.p) {
+        let play_clicked = play_button_scaled(ui, now.playing, self.p, scale);
+        if play_clicked {
             if now.track.is_some() {
                 p.toggle_play()
             } else {
                 self.start_wave()
             }
         }
-        if icon(ui, "skip_next", "Следующий") {
+        if icon_scaled(ui, "skip_next", "Следующий", scale) {
             p.next()
         }
         if full
-            && toggle_icon(
+            && toggle_icon_scaled(
                 ui,
                 if now.repeat.as_str() == "one" {
                     "repeat_one"
@@ -929,7 +939,7 @@ impl App {
                     "all" => "Повтор очереди",
                     _ => "Повтор выключен",
                 },
-                now.repeat.as_str() != "off",
+                now.repeat.as_str() != "off", scale,
             )
         {
             p.cycle_repeat()
@@ -996,18 +1006,21 @@ impl App {
         }
     }
     fn volume(&self, ui: &mut Ui, now: &PlayerSnapshot, width: f32) {
-        let width = width.min((ui.available_width() - VOLUME_FIXED_WIDTH).max(0.));
-        let (row, _) = ui.allocate_exact_size(vec2(width + VOLUME_FIXED_WIDTH, 32.), Sense::hover());
-        let mute = Rect::from_min_size(row.min, Vec2::splat(CONTROL_SIZE));
-        let rail_rect = Rect::from_min_size(pos2(mute.right() + CONTROL_GAP, row.top()), vec2(width, row.height()));
-        let percent = Rect::from_min_size(pos2(rail_rect.right() + CONTROL_GAP, row.top()), vec2(48., row.height()));
+        self.volume_scaled(ui, now, width, 1., false);
+    }
+    fn volume_scaled(&self, ui: &mut Ui, now: &PlayerSnapshot, width: f32, scale: f32, rounded: bool) {
+        let width = width.min((ui.available_width() - VOLUME_FIXED_WIDTH * scale).max(0.));
+        let (row, _) = ui.allocate_exact_size(vec2(width + VOLUME_FIXED_WIDTH * scale, 32. * scale), Sense::hover());
+        let mute = Rect::from_min_size(row.min, Vec2::splat(CONTROL_SIZE * scale));
+        let rail_rect = Rect::from_min_size(pos2(mute.right() + CONTROL_GAP * scale, row.top()), vec2(width, row.height()));
+        let percent = Rect::from_min_size(pos2(rail_rect.right() + CONTROL_GAP * scale, row.top()), vec2(48. * scale, row.height()));
         let key = Id::new("last-audible");
         let mut v = now.volume;
         if v > 0. {
             ui.data_mut(|d| d.insert_temp(key, v));
         }
         let before = v;
-        if icon(
+        if icon_scaled(
             &mut dock_cell(ui, "volume-mute", mute),
             if v == 0. {
                 "volume_off"
@@ -1020,7 +1033,7 @@ impl App {
                 "Включить звук"
             } else {
                 "Выключить звук"
-            },
+            }, scale,
         ) {
             v = if v > 0. {
                 0.
@@ -1030,6 +1043,7 @@ impl App {
         }
         let mut slider_ui = dock_cell(ui, "volume-rail", rail_rect);
         slider_ui.spacing_mut().slider_width = width;
+        slider_ui.spacing_mut().interact_size = Vec2::splat(32. * scale);
         slider_ui.set_opacity(0.);
         let slider = slider_ui.add(
             Slider::new(&mut v, 0.0..=1.)
@@ -1043,35 +1057,48 @@ impl App {
                 v = (v + 0.05 * scroll.signum() as f64).clamp(0., 1.);
             }
         }
-        let rail = slider.rect.shrink2(vec2(5., 0.));
+        let rail = slider.rect.shrink2(vec2(5. * scale, 0.));
         let y = row.center().y;
         let x = rail.left() + rail.width() * v as f32;
         let painter = ui.painter();
-        if x > rail.left() + 5. {
-            painter.line_segment(
-                [rail.left_center(), pos2(x - 5., y)],
-                Stroke::new(6_f32, self.p.accent),
+        if rounded {
+            painter.line_segment([rail.left_center(), rail.right_center()], Stroke::new(4. * scale, self.p.muted.gamma_multiply(0.38)));
+            painter.line_segment([rail.left_center(), pos2(x, y)], Stroke::new(4. * scale, self.p.accent));
+            if slider.hovered() || slider.has_focus() {
+                painter.circle_filled(pos2(x, y), 12. * scale, self.p.accent.gamma_multiply(0.22));
+            }
+            painter.circle_filled(pos2(x, y), 5.5 * scale, self.p.accent);
+        } else {
+            if x > rail.left() + 5. {
+                painter.line_segment(
+                    [rail.left_center(), pos2(x - 5., y)],
+                    Stroke::new(6_f32, self.p.accent),
+                );
+            }
+            if x < rail.right() - 5. {
+                painter.line_segment(
+                    [pos2(x + 5., y), rail.right_center()],
+                    Stroke::new(6_f32, self.p.muted.gamma_multiply(0.52)),
+                );
+            }
+            if slider.hovered() || slider.has_focus() {
+                painter.circle_filled(pos2(x, y), 13., self.p.accent.gamma_multiply(0.22));
+            }
+            painter.rect_filled(
+                Rect::from_center_size(pos2(x, y), vec2(4., 20.)),
+                2.,
+                self.p.accent,
             );
         }
-        if x < rail.right() - 5. {
-            painter.line_segment(
-                [pos2(x + 5., y), rail.right_center()],
-                Stroke::new(6_f32, self.p.muted.gamma_multiply(0.52)),
-            );
-        }
-        if slider.hovered() || slider.has_focus() {
-            painter.circle_filled(pos2(x, y), 13., self.p.accent.gamma_multiply(0.22));
-        }
-        painter.rect_filled(
-            Rect::from_center_size(pos2(x, y), vec2(4., 20.)),
-            2.,
-            self.p.accent,
-        );
         if v != before {
             self.s.settings.set(K::Volume, V::Float(v));
         }
         dock_cell(ui, "volume-percent", percent).add_sized(
-            percent.size(), Label::new(RichText::new(format!("{:.0}%", v * 100.)).strong().color(self.p.ink))
+            percent.size(), Label::new(if rounded {
+                RichText::new(format!("{:.0}%", v * 100.)).font(dock_font(13. * scale, false)).color(self.p.muted)
+            } else {
+                RichText::new(format!("{:.0}%", v * 100.)).strong().color(self.p.ink)
+            })
                 .halign(Align::Center),
         );
     }
@@ -1229,9 +1256,9 @@ impl App {
         self.progress(ui, now, false);
     }
     pub fn lyrics(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool) {
-        self.lyrics_content(ui, now, in_dock, false)
+        self.lyrics_content(ui, now, in_dock, false, 1.)
     }
-    fn lyrics_content(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool, focus: bool) {
+    fn lyrics_content(&mut self, ui: &mut Ui, now: &PlayerSnapshot, in_dock: bool, focus: bool, scale: f32) {
         let mut l = self.s.lyrics.snapshot();
         if self.smoke {
             let scenario = std::env::args().nth(2).unwrap_or_default();
@@ -1310,7 +1337,7 @@ impl App {
                 .id_salt(("plain", &l.track_id, now.attempt))
                 .show(ui, |ui| {
                     for line in l.lines.iter() {
-                        ui.label(RichText::new(line.text()).size(if focus { 22. } else { 18. }).color(ink));
+                        ui.label(RichText::new(line.text()).size(if focus { 22. * scale } else { 18. }).color(ink));
                     }
                 });
             return;
@@ -1331,7 +1358,7 @@ impl App {
         ScrollArea::vertical()
             .id_salt(("lyrics", &l.track_id, now.attempt))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = if focus { 18. } else { 16. };
+                ui.spacing_mut().item_spacing.y = if focus { 18. * scale } else { 16. };
                 if focus { ui.set_max_width((ui.available_width() - 13.).max(40.)); }
                 ui.add_space(edge);
                 let running = now.playing && !now.buffering;
@@ -1367,7 +1394,7 @@ impl App {
                             0.,
                             TextFormat {
                                 font_id: if focus {
-                                    dock_font(if ui.available_width() >= 440. { 30. } else { 24. }, active)
+                                    dock_font((if ui.available_width() >= 440. { 30. } else { 24. }) * scale, active)
                                 } else { FontId::proportional(25.) },
                                 color,
                                 ..Default::default()
@@ -1400,14 +1427,14 @@ impl App {
                     let response = if focus {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.;
-                            ui.add_space(12.);
+                            ui.add_space(12. * scale);
                             ui.add(Label::new(job).wrap().sense(Sense::click()))
                         }).inner
                     } else { ui.add(Label::new(job).sense(Sense::click())) };
                     if focus && active {
                         let r = response.rect;
-                        let mark = Rect::from_min_size(pos2(r.left() - 11., r.top() + 2.),
-                            vec2(3., (r.height() - 4.).max(4.)));
+                        let mark = Rect::from_min_size(pos2(r.left() - 11. * scale, r.top() + 2.),
+                            vec2(3. * scale, (r.height() - 4.).max(4.)));
                         ui.painter().rect_filled(mark, 2, accent);
                     }
                     if response.clicked() {
@@ -1431,6 +1458,9 @@ impl App {
             });
     }
     fn playing_cover(&mut self, ui: &mut Ui, now: &PlayerSnapshot, size: f32) -> Response {
+        self.playing_cover_style(ui, now, size, false)
+    }
+    fn playing_cover_style(&mut self, ui: &mut Ui, now: &PlayerSnapshot, size: f32, focus: bool) -> Response {
         let target = if now.levels_wanted && now.playing && !now.buffering {
             now.level.clamp(0., 1.) as f32
         } else {
@@ -1446,18 +1476,20 @@ impl App {
         if (pulse - target).abs() > 0.002 {
             ui.ctx().request_repaint();
         }
-        let pad = size * 0.023 * (1. - pulse);
+        let pad = if focus { 2. + size * 0.012 * (1. - pulse) } else { size * 0.023 * (1. - pulse) };
         ui.add_space(pad);
         let tile = size - 2. * pad;
-        let response = self.art.draw(ui, &now.cover_file, tile, self.p);
+        let radius = if focus { focus_cover_radius(tile) } else { cover_radius(tile) };
+        let response = self.art.draw_rounded(ui, &now.cover_file, tile, self.p, radius);
         if self.s.settings.get_bool(K::CoverSpin) {
-            let r = response.rect.expand(5.);
-            let radius = cover_radius(tile) as f32 + 5.;
+            // The focus tile's rim is inside its clip rect, following the image outline.
+            let r = if focus { response.rect.shrink(1.5) } else { response.rect.expand(5.) };
+            let radius = if focus { (radius as f32 - 1.5).max(1.) } else { radius as f32 + 5. };
             let painter = ui.painter();
             painter.rect_stroke(
                 r,
                 radius as u8,
-                Stroke::new(1.5_f32, self.p.accent.gamma_multiply(0.65)),
+                Stroke::new(if focus { 1_f32 } else { 1.5 }, self.p.accent.gamma_multiply(if focus { 0.35 } else { 0.65 })),
                 StrokeKind::Middle,
             );
             if now.playing {
@@ -1475,7 +1507,7 @@ impl App {
                 };
                 let phase = self.motion.phase * 0.035;
                 let path = (0..=48).map(|i| point(phase + i as f32 / 320.)).collect();
-                painter.add(Shape::line(path, Stroke::new(2.5_f32, self.p.accent)));
+                painter.add(Shape::line(path, Stroke::new(if focus { 1.5_f32 } else { 2.5 }, self.p.accent)));
             }
         }
         ui.add_space(pad);
