@@ -112,8 +112,8 @@ internal fun TrackCard(track: Track, state: PlayerState, app: App, open: Boolean
         val source by app.saynex.source.collectAsStateWithLifecycle()
         val permission by app.saynex.permission.collectAsStateWithLifecycle()
         val replaced = source?.let { it.trackId == track.id && it.generation == permission.generation &&
-            it.ready && (it.ownerReplacement || permission.enabled && it.entry != null) } == true
-        val layout = remember(maxWidth, maxHeight, fontScale, replaced) { nowCardLayout(maxWidth.value, maxHeight.value, fontScale, replaced) }
+            (it.ownerReplacement || permission.enabled && it.entry != null) } == true
+        val layout = remember(maxWidth, maxHeight, fontScale) { nowCardLayout(maxWidth.value, maxHeight.value, fontScale) }
         val simpleActions = !layout.actionsOnInfo && layout.cover >= 48f && layout.volume == CardVolume.Separate &&
             expandedTransport(layout.rightWidth - 2f * footerHorizontalInset(layout.rightWidth))
         val volume = rememberMediaVolume()
@@ -306,7 +306,7 @@ private fun TrackCardInfo(track: Track, error: String, height: Dp, compact: Bool
         Column(Modifier.fillMaxSize().padding(horizontal = 5.dp).clip(RoundedCornerShape(4.dp))
             .combinedClickable(enabled = hasArtist || hasAlbum, onClickLabel = if (hasArtist) "Открыть исполнителя" else "Открыть альбом",
                 onClick = ::openArtist, onLongClickLabel = "Открыть альбом", onLongClick = if (hasAlbum) ({ onOpenPage("album:${track.albumId}") }) else null),
-            horizontalAlignment = Alignment.Start, verticalArrangement = Arrangement.Center) {
+            horizontalAlignment = Alignment.Start, verticalArrangement = if (compact) Arrangement.Center else Arrangement.Top) {
             Text(if (compact && displayArtist.isNotEmpty()) "${track.title} · $displayArtist" else track.title,
                 Modifier.fillMaxWidth(), style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge.copy(fontSize = 28.sp, lineHeight = 32.sp),
                 fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Start)

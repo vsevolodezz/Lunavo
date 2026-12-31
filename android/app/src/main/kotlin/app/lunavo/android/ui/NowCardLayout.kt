@@ -57,11 +57,12 @@ internal const val FOOTER_COMFORT_SPACE = 20f
 
 /** Never impose a minimum artwork size over measured constraints. Extra space goes to artwork,
  * not touch targets; compact layouts move less common controls into a menu rather than clip them. */
-internal fun nowCardLayout(width: Float, height: Float, fontScale: Float = 1f, replacement: Boolean = false): NowCardLayout {
+internal fun nowCardLayout(width: Float, height: Float, fontScale: Float = 1f): NowCardLayout {
     val w = width.coerceAtLeast(1f)
     val h = height.coerceAtLeast(0f)
     val fs = fontScale.coerceAtLeast(1f)
-    val normalInfo = (if (replacement) 80f else 58f) * fs
+    // Reserve the possible badge row even on ordinary tracks: changing the recording must not move art or seek.
+    val normalInfo = 76f * fs
     val shortInfo = max(48f, 28f * fs + 8f)
     val horizontal = (w >= 420f && (h < 380f || w > h * 1.35f)) || (w >= 300f && h < 220f) || (w >= 224f && h < shortInfo + 96f)
     var info = normalInfo

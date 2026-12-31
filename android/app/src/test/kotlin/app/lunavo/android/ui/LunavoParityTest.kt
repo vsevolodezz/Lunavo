@@ -45,10 +45,9 @@ class LunavoParityTest {
         assertTrue(expandedTransport(264f))
         assertFalse(expandedTransport(300f, hasExtra = true))
         for (fs in listOf(1f, 1.5f, 2f)) for ((w,h) in listOf(304f to 380f, 390f to 704f, 900f to 520f)) {
-            val ordinary = nowCardLayout(w,h,fs)
-            val replaced = nowCardLayout(w,h,fs,replacement = true)
-            assertTrue(replaced.heightUsed <= h + .01f)
-            if (!ordinary.compactInfo && !replaced.compactInfo) assertTrue(replaced.infoHeight >= ordinary.infoHeight + 20f * fs)
+            val layout = nowCardLayout(w,h,fs)
+            assertTrue(layout.heightUsed <= h + .01f)
+            if (!layout.compactInfo) assertTrue(layout.infoHeight >= (32f + 22f + 18f) * fs)
         }
     }
 }
