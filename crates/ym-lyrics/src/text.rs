@@ -132,6 +132,29 @@ pub fn is_placeholder<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
     texts.len() <= 2 && texts.iter().all(|t| CJK_ONLY.is_match(t))
 }
 
+/// A standalone provider UI action or markup is not a lyric. Keep real short
+/// lines (including these phrases within a larger lyric) and avoid length heuristics.
+pub(crate) fn invalid_payload<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut any = false;
+    let mut only_actions = true;
+    for raw in texts {
+        if raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+            return true;
+        }
+        for row in raw.lines() {
+            let row = row.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if row.is_empty() { continue; }
+            any = true;
+            let lower = row.to_lowercase();
+            if ["<!doctype", "<html", "<head", "<body", "<script", "<title", "<button", "<div", "<iframe"]
+                .iter().any(|tag| lower.strip_prefix(*tag).is_some_and(|tail| tail.starts_with(|c: char| c == '>' || c.is_whitespace()) || tail.is_empty()))
+            { return true; }
+            only_actions &= matches!(lower.as_str(), "удалить текст" | "редактировать текст" | "добавить текст" | "delete lyrics" | "edit lyrics" | "add lyrics");
+        }
+    }
+    !any || only_actions
+}
+
 /// Мета-строка (作词/composer/…:) — выбрасывается из текста.
 pub fn is_meta_line(text: &str) -> bool {
     META_LINE.is_match(text)
@@ -172,6 +195,18 @@ mod tests {
     fn version_words() {
         assert_eq!(version_tags("Song (Live Remix)"), vec!["remix", "live", "mix"]);
         assert!(version_tags("Song").is_empty());
+    }
+
+    #[test]
+    fn standalone_ui_payloads_are_not_lyrics() {
+        for text in ["Удалить текст", " \u{feff}УДАЛИТЬ ТЕКСТ \r\n", "delete lyrics", "<html>Error</html>", "<!DOCTYPE HTML>", "<button class=x>Удалить текст</button>", "bad\0text", "   "] {
+            assert!(invalid_payload([text]), "{text:?}");
+        }
+        assert!(invalid_payload(["Удалить текст", "Удалить текст"]));
+        for text in ["Да", "Я", "x", "Удалить", "Удалить текст из памяти", "Удалить текст!", "<3", "你好世界"] {
+            assert!(!invalid_payload([text]), "{text:?}");
+        }
+        assert!(!invalid_payload(["Удалить текст", "и вспомнить всё"]));
     }
 
     #[test]

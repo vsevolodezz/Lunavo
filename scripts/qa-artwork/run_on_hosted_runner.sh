@@ -48,7 +48,19 @@ for mode in sync plain; do
     xml="/sdcard/lunavo-qa-$mode-$i.xml"
     if "${A[@]}" shell uiautomator dump "$xml" >/dev/null 2>&1 &&
        "${A[@]}" shell cat "$xml" > "$WORK/$mode.xml" &&
-       grep -Fq 'Первая тестовая строка' "$WORK/$mode.xml"; then found=yes; break; fi
+       python3 - "$mode" "$WORK/$mode.xml" <<'PY_CHECK'
+import sys, xml.etree.ElementTree as ET
+mode, path = sys.argv[1:]
+nodes = list(ET.parse(path).getroot().iter("node"))
+texts = {n.get("text") for n in nodes}
+if mode == "plain":
+    assert "Первая тестовая строка" in texts
+else:
+    current = "Длинная тестовая строка для проверки корректного переноса"
+    assert any(n.get("text") == current and (n.get("checked") == "true" or n.get("selected") == "true") for n in nodes)
+    assert "Спокойное начертание" in texts and "Строка для прокрутки" in texts
+PY_CHECK
+    then found=yes; break; fi
     sleep 1
   done
   [[ $found == yes ]] || { echo "Native $mode lyrics did not load"; exit 1; }

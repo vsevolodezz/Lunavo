@@ -106,6 +106,11 @@ pub struct LyricsResult {
     pub negative_cache_version: u32,
 }
 
+fn has_displayable_text(lines: &[Line]) -> bool {
+    let texts: Vec<String> = lines.iter().map(Line::text).collect();
+    !text::invalid_payload(texts.iter().map(String::as_str))
+}
+
 impl LyricsResult {
     pub fn found(source: &str, kind: &str, lines: Vec<Line>) -> Self {
         Self { ok: true, source: source.into(), kind: kind.into(), lines, ..Default::default() }
@@ -225,7 +230,10 @@ impl LyricsFetcher {
     pub async fn read_cache(&self, track_id: &str) -> Option<LyricsResult> {
         let path = self.cache_path(track_id);
         let raw = tokio::fs::read_to_string(&path).await.ok()?;
-        let cached: LyricsResult = serde_json::from_str(&raw).ok()?;
+        let mut cached: LyricsResult = serde_json::from_str(&raw).ok()?;
+        // Older positive entries were trusted without validating their payload.
+        if cached.ok && !has_displayable_text(&cached.lines) { return None; }
+        additional::upgrade_line_cache(&mut cached);
         let unison = cached.source == "Unison";
         if unison {
             // Recheck edits/removals after 24 h; no stale results, even offline.
@@ -252,6 +260,10 @@ impl LyricsFetcher {
 
     /// Как _fetch_cached в lyrics.py: файл <cache_dir>/<sha1(f"{CACHE_VERSION}|{track_id}")>.json;
     pub async fn plain_backup(&self, query: &LyricsQuery, yandex: Option<YandexLrc>) -> Option<LyricsResult> {
+        self.plain_backup_at(query, yandex, reqwest::Url::parse("https://api.lyrics.ovh/v1").ok()?).await
+    }
+
+    async fn plain_backup_at(&self, query: &LyricsQuery, yandex: Option<YandexLrc>, mut url: reqwest::Url) -> Option<LyricsResult> {
         if let Some(get) = yandex
             && let Ok(Ok(Some(raw))) = tokio::time::timeout(Duration::from_secs(5), get()).await
             && let Some(result) = plain_lines("Яндекс", &raw)
@@ -260,7 +272,6 @@ impl LyricsFetcher {
         }
         let artist = text::primary_artist(&query.artist);
         if artist.is_empty() || query.title.trim().is_empty() { return None; }
-        let mut url = reqwest::Url::parse("https://api.lyrics.ovh/v1").ok()?;
         url.path_segments_mut().ok()?.push(&artist).push(&query.title);
         let mut response = self.http.get(url).timeout(Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?;
         let mut bytes = Vec::new();
@@ -295,13 +306,16 @@ impl LyricsFetcher {
     }
 
     async fn finish_sources(&self, query: &LyricsQuery, mut result: LyricsResult, plain: Option<YandexLrc>) -> LyricsResult {
-        if result.ok { return result; }
+        if result.ok {
+            if has_displayable_text(&result.lines) { return result; }
+            result = LyricsResult::not_found(result.details);
+        }
         // Existing plain-text providers keep priority over the new community sources.
         if let Some(hit) = self.plain_backup(query, plain).await { return hit; }
         for (provider, unison) in [("Kugou", false), ("Unison", true)] {
             match additional::lookup(&self.http, query, unison).await {
-                Ok(Some(hit)) => return hit,
-                Ok(None) => (),
+                Ok(Some(hit)) if has_displayable_text(&hit.lines) => return hit,
+                Ok(_) => (),
                 Err(e) => result.details.push(format!("{provider}: {e}")),
             }
         }
@@ -329,7 +343,7 @@ impl LyricsFetcher {
                 let texts: Vec<String> = lines.iter().map(Line::text).collect();
                 if !lines.is_empty() && is_placeholder(texts.iter().map(String::as_str)) {
                     tracing::debug!("lyrics: netease yrc: placeholder, skip");
-                } else if !lines.is_empty() {
+                } else if has_displayable_text(&lines) {
                     return LyricsResult::found("NetEase", "word", lines);
                 }
             }
@@ -341,9 +355,9 @@ impl LyricsFetcher {
         let token = attempt(&mut errors, "musixmatch-token", token).flatten().filter(|t| !t.is_empty());
         if let Some(token) = token {
             match attempt(&mut errors, "musixmatch", sources::mxm_fetch(http, query, &token).await).flatten() {
-                Some(("word", lines)) => return LyricsResult::found("Musixmatch", "word", lines),
-                Some((_, lines)) => mxm_line = lines,
-                None => {}
+                Some(("word", lines)) if has_displayable_text(&lines) => return LyricsResult::found("Musixmatch", "word", lines),
+                Some((kind, lines)) if kind != "word" && has_displayable_text(&lines) => mxm_line = lines,
+                _ => {}
             }
         }
 
@@ -351,7 +365,7 @@ impl LyricsFetcher {
         let lrc = attempt(&mut errors, "lrclib", sources::lrclib_fetch(http, query).await).flatten();
         if let Some(lrc) = lrc.filter(|l| !l.is_empty()) {
             let lines = build_from_timed_lines(&lines_from_lrc(&lrc), duration);
-            if !lines.is_empty() {
+            if has_displayable_text(&lines) {
                 return LyricsResult::found("LRCLIB", "line", lines);
             }
         }
@@ -367,7 +381,7 @@ impl LyricsFetcher {
             let pairs = lines_from_lrc(ne_lrc);
             if !is_placeholder(pairs.iter().map(|(_, t)| t.as_str())) {
                 let lines = build_from_timed_lines(&pairs, duration);
-                if !lines.is_empty() {
+                if has_displayable_text(&lines) {
                     return LyricsResult::found("NetEase", "line", lines);
                 }
             }
@@ -378,7 +392,7 @@ impl LyricsFetcher {
             let lrc = attempt(&mut errors, "yandex", yandex().await).flatten();
             if let Some(lrc) = lrc.filter(|l| !l.is_empty()) {
                 let lines = build_from_timed_lines(&lines_from_lrc(&lrc), duration);
-                if !lines.is_empty() {
+                if has_displayable_text(&lines) {
                     return LyricsResult::found("Яндекс", "line", lines);
                 }
             }
@@ -390,7 +404,7 @@ impl LyricsFetcher {
 
 fn plain_lines(source: &str, raw: &str) -> Option<LyricsResult> {
     let rows: Vec<_> = raw.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-    if rows.is_empty() || raw.len() > 131072 || rows.len() > 2000 || raw.trim_start().starts_with('<') || is_placeholder(rows.iter().copied()) { return None; }
+    if rows.is_empty() || raw.len() > 131072 || rows.len() > 2000 || raw.trim_start().starts_with('<') || text::invalid_payload(rows.iter().copied()) || is_placeholder(rows.iter().copied()) { return None; }
     let lines = rows.into_iter().map(|x| Line::Words {
         t: 0., e: 0., i: false, w: vec![Word { x: x.into(), ..Default::default() }],
     }).collect();
@@ -401,6 +415,14 @@ fn plain_lines(source: &str, raw: &str) -> Option<LyricsResult> {
 fn plain_has_no_invented_timestamps() {
     assert!(plain_lines("test", "  ").is_none());
     assert!(plain_lines("test", "<html>error").is_none());
+    assert!(plain_lines("Яндекс", "Удалить текст").is_none());
+    assert!(plain_lines("Яндекс", "\u{feff} УДАЛИТЬ ТЕКСТ\r\n").is_none());
+    assert_eq!(plain_lines("Яндекс", "Да").unwrap().lines[0].text(), "Да");
+    assert!(plain_lines("Яндекс", "Удалить текст из памяти").is_some());
+    assert!(plain_lines("Яндекс", "Удалить текст\nи вспомнить всё").is_some());
+    assert!(!has_displayable_text(&build_from_timed_lines(&lines_from_lrc("[00:02.00]Удалить текст"), 30.)));
+    assert!(!has_displayable_text(&build_from_timed_lines(&lines_from_lrc("[00:02.00]<html>error"), 30.)));
+    assert!(has_displayable_text(&build_from_timed_lines(&lines_from_lrc("[00:02.00]Да"), 30.)));
     let result = plain_lines("test", "first\nsecond").unwrap();
     assert_eq!(result.kind, "plain");
     assert_eq!(result.lines[1].text(), "second");
@@ -506,6 +528,48 @@ mod tests {
         let hit = fetcher.finish_sources(&query, LyricsResult::not_found(vec![]), Some(plain.clone())).await;
         assert_eq!((hit.source.as_str(), hit.kind.as_str(), hit.lines[0].text()), ("Яндекс", "plain", "fixture text".into()));
         assert_eq!(fetcher.finish_sources(&query, sample(), Some(plain)).await, sample());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_yandex_plain_falls_through_to_next_local_provider() {
+        use futures::FutureExt;
+        use std::{io::{Read, Write}, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let mut buf = [0; 4096];
+            let n = client.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /v1/Fixture/Synthetic"));
+            let body = r#"{"lyrics":"Да"}"#;
+            write!(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("ym-lyrics-invalid-provider-{}", std::process::id()));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetcher = LyricsFetcher::with_client(dir.clone(), http);
+        let query = LyricsQuery { title: "Synthetic".into(), artist: "Fixture".into(), ..Default::default() };
+        let invalid: YandexLrc = Arc::new(|| async { Ok(Some("Удалить текст".into())) }.boxed());
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1")).unwrap();
+        let hit = fetcher.plain_backup_at(&query, Some(invalid), url).await.unwrap();
+        assert_eq!((hit.source.as_str(), hit.kind.as_str(), hit.lines[0].text()), ("lyrics.ovh", "plain", "Да".into()));
+        responder.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_cached_positive_is_not_served() {
+        let dir = std::env::temp_dir().join(format!("ym-lyrics-invalid-cache-{}", std::process::id()));
+        let fetcher = LyricsFetcher::new(dir.clone());
+        for (i, (kind, raw)) in [("plain", "Удалить текст"), ("line", "<html>Error</html>"), ("line", "Удалить текст")].into_iter().enumerate() {
+            let result = LyricsResult::found("Яндекс", kind, vec![Line::Words { t:0., e:1., w: vec![Word { x:raw.into(), s:0., e:1., p:None }], i: false }]);
+            let id = format!("bad-{i}");
+            fetcher.write_cache(&id, &result).await.unwrap();
+            assert!(fetcher.read_cache(&id).await.is_none());
+        }
+        let valid = plain_lines("Яндекс", "Да").unwrap();
+        fetcher.write_cache("short", &valid).await.unwrap();
+        assert_eq!(fetcher.read_cache("short").await, Some(valid));
         let _ = std::fs::remove_dir_all(dir);
     }
 

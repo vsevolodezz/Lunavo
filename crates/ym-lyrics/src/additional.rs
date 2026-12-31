@@ -4,7 +4,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use crate::{Line, LyricsQuery, LyricsResult, Word};
-use crate::text::{is_meta_line, is_placeholder};
+use crate::text::{invalid_payload, is_meta_line, is_placeholder};
 
 // Maintainer confirmed Lunavo is a free personal noncommercial project.
 // Service eligibility is not a license to the underlying lyrics. Recheck if the project changes.
@@ -60,6 +60,33 @@ async fn bounded_json(http: &Client, url: Url) -> Result<Option<Value>, String> 
 
 fn same(a: &str, b: &str) -> bool { a.trim().to_lowercase() == b.trim().to_lowercase() }
 
+fn interpolated_line_words(text: &str, start: f64, end: f64) -> Vec<Word> {
+    let mut words = crate::lrc::interpolate_words(text, start, end);
+    // The shared estimator rounds to milliseconds; keep that estimate within
+    // the provider's original line boundaries, including fractional durations.
+    for word in &mut words {
+        word.s = word.s.clamp(start, end);
+        word.e = word.e.clamp(word.s, end);
+    }
+    if let Some(first) = words.first_mut() { first.s = start; }
+    if let Some(last) = words.last_mut() { last.e = end; }
+    words
+}
+
+/// Older cached community LRC stored one Word for an entire line. Upgrade
+/// only these line-only records; do not modify real word timing or plain text.
+pub(crate) fn upgrade_line_cache(result: &mut LyricsResult) {
+    if result.kind != "line" || !matches!(result.source.as_str(), "Kugou" | "Unison") { return; }
+    for line in &mut result.lines {
+        if let Line::Words { t, e, w, i } = line
+            && !*i && w.len() == 1 && t.is_finite() && e.is_finite() && *e > *t
+        {
+            let words = interpolated_line_words(&w[0].x, *t, *e);
+            if !words.is_empty() { *w = words; *i = true; }
+        }
+    }
+}
+
 fn timed(source: &str, text: &str, q: &LyricsQuery) -> Option<LyricsResult> {
     if text.len() > MAX_BYTES || text.lines().count() > 2000 || text.trim_start().starts_with('<') { return None; }
     for row in text.lines() {
@@ -76,13 +103,17 @@ fn timed(source: &str, text: &str, q: &LyricsQuery) -> Option<LyricsResult> {
     }
     let pairs = crate::lrc::lines_from_lrc(text);
     if pairs.is_empty() || pairs.iter().any(|(t, s)| !t.is_finite() || *t > q.duration || s.contains(['<','>']))
+        || invalid_payload(pairs.iter().map(|(_, s)| s.as_str()))
         || is_placeholder(pairs.iter().map(|(_, s)| s.as_str())) { return None; }
     let mut lines = Vec::new();
     for (i, (t, text)) in pairs.iter().enumerate() {
         if text.is_empty() || is_meta_line(text) { continue; }
         let end = pairs.get(i + 1).map_or(q.duration, |(t, _)| *t);
         if end > *t {
-            lines.push(Line::Words { t: *t, e: end, w: vec![Word { x: text.clone(), s: *t, e: end, p: None }], i: false });
+            let words = interpolated_line_words(text, *t, end);
+            if !words.is_empty() {
+                lines.push(Line::Words { t: *t, e: end, w: words, i: true });
+            }
         }
     }
     (!lines.is_empty()).then(|| LyricsResult::found(source, "line", lines))
@@ -134,8 +165,11 @@ mod tests {
         assert_eq!(url.query_pairs().map(|(k,v)| (k.into_owned(),v.into_owned())).collect::<Vec<_>>(), want.map(|(k,v)| (k.to_owned(), v.to_owned())));
         let hit = parse(json!({"provider":"kugou","lyrics":"[ti:Sample #2 (Test)]\n[00:02.30]one two\n[00:07.00]three"}), &q, false).unwrap();
         assert_eq!((hit.lines[0].start(), hit.lines[0].end(), hit.lines[1].end()), (2.3, 7., 12.4));
-        assert!(matches!(&hit.lines[0], Line::Words { w, i: false, .. } if w.len() == 1));
-        for wrong in ["no timing", "[ar:Other]\n[00:01.00]x", "[AR:Other]\n[00:01.00]x", "[00:40.00]x", "[18446744073709551615:00]x", "[00:02.00]<html>x", "[offset:400]\n[00:01.00]x"] {
+        assert!(matches!(&hit.lines[0], Line::Words { w, i: true, .. } if w.len() == 2 && w[0].s == 2.3 && w[1].e == 7.));
+        let short_q = LyricsQuery { duration: 12.3456, ..q.clone() };
+        let tail = timed("Kugou", "[00:04.25]One two three", &short_q).unwrap();
+        assert!(matches!(&tail.lines[0], Line::Words { w, i: true, .. } if w.len() == 3 && w[0].s == 4.25 && w[2].e == short_q.duration && w.iter().all(|word| word.s >= 4.25 && word.s <= word.e && word.e <= short_q.duration)));
+        for wrong in ["no timing", "[ar:Other]\n[00:01.00]x", "[AR:Other]\n[00:01.00]x", "[00:40.00]x", "[18446744073709551615:00]x", "[00:02.00]<html>x", "[00:01.00]Удалить текст", "[offset:400]\n[00:01.00]x"] {
             assert!(parse(json!({"provider":"kugou","lyrics":wrong}), &q, false).is_none());
         }
         assert!(parse(json!({"provider":"qq","lyrics":"[00:01.00]x"}), &q, false).is_none());
@@ -171,6 +205,27 @@ mod tests {
             else { assert!(got.is_err()); }
         }
     }
+    #[tokio::test]
+    async fn cached_community_line_word_estimate_preserves_credit_and_bounds() {
+        let q = query();
+        let v = json!({"success":true,"data":{"song":q.title,"artist":q.artist,"album":q.album,"format":"lrc","lyrics":"[00:04.25]One two three","videoId":"fixture_123",
+            "submitter":{"displayName":"Test curator","keyId":"key_test"}}});
+        let hit = parse(v, &q, true).unwrap();
+        assert!(matches!(&hit.lines[0], Line::Words { w, i: true, .. } if w.len() == 3));
+        let mut old = hit.clone();
+        old.lines = vec![Line::Words { t:4.25, e:q.duration, w:vec![Word { x:"One two three".into(), s:4.25, e:q.duration, p:None }], i:false }];
+        let dir = std::env::temp_dir().join(format!("lunavo-unison-old-line-test-{}", std::process::id()));
+        let fetcher = crate::LyricsFetcher::new(dir.clone());
+        fetcher.write_cache("old-line", &old).await.unwrap();
+        let migrated = fetcher.read_cache("old-line").await.unwrap();
+        assert_eq!(migrated, hit);
+        let mut plain = crate::plain_lines("Unison", "One two three").unwrap();
+        plain.unison_credit = hit.unison_credit.clone();
+        fetcher.write_cache("plain", &plain).await.unwrap();
+        assert_eq!(fetcher.read_cache("plain").await, Some(plain));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn unison_credit_is_mandatory_and_cache_is_bounded() {
         let q = query();
