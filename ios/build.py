@@ -48,7 +48,7 @@ else:
     run("ld.lld","-flavor","darwin","-arch","arm64","-platform_version","ios","15.0","17.0","-no_adhoc_codesign","-o",out/"Lunavo",out/"main.o",*libs)
 info = dict(CFBundleExecutable="Lunavo",CFBundleName="Lunavo",CFBundleDisplayName="Lunavo",
     CFBundleIdentifier="com.vsevolodezz.lunavo",CFBundlePackageType="APPL",
-    CFBundleShortVersionString="0.4.6",CFBundleVersion="60",CFBundleInfoDictionaryVersion="6.0",
+    CFBundleShortVersionString="0.5.0",CFBundleVersion="61",CFBundleInfoDictionaryVersion="6.0",
     UIBackgroundModes=["audio"],UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
         UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[
