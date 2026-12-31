@@ -106,8 +106,8 @@ static inline void coverPerimeterPoint(double side,double radius,double phase,do
 
 /* Lyrics empty card is centered in its own viewport, above the transport. */
 typedef struct { double x,y,w,h; } LyricsCardLayout;
-static inline LyricsCardLayout lyricsCardLayout(double width,double height,int actions){
-  double w=visualClamp(width-24,148,214),h=actions==2?256:actions?206:158;
+static inline LyricsCardLayout lyricsCardLayout(double width,double height,int canRetry){
+  double w=visualClamp(width-24,148,214),h=canRetry?206:158;
   return (LyricsCardLayout){(width-w)/2,visualClamp((height-h)/2,0,height),w,h};
 }
 /* Continuous rounded morph between two soft shapes. At phase 0 it is a static rounded pentagon. */

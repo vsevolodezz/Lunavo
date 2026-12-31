@@ -2038,8 +2038,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
         lyricsLoader.isAccessibilityElement=1;lyricsLoader.accessibilityLabel=@"Загружаем текст";
         [body addSubview:lyricsLoader];
       }else{
-        BOOL genius=state==LyricMissing&&!localPlaybackPath.length&&[self geniusURL]!=nil;
-        LyricsCardLayout g=lyricsCardLayout(w,h,canRetry+genius);
+        LyricsCardLayout g=lyricsCardLayout(w,h,canRetry);
         UIView *card=[UIView new];card.frame=R(g.x,g.y,g.w,g.h);
         card.backgroundColor=rgb(LunavoPanel);rounded(card,22);[body addSubview:card];
         UIView *tile=[UIView new];tile.frame=R((g.w-56)/2,22,56,56);
@@ -2052,11 +2051,6 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
           UIButton *retry=[self button:card rect:R((g.w-124)/2,140,124,44) title:@"Повторить"
              action:@selector(retryLyrics) fill:LunavoSecondaryPanel];
           retry.accessibilityLabel=@"Повторить поиск текста";
-        }
-        if(genius){
-          UIButton *search=[self button:card rect:R(12,canRetry?190:140,g.w-24,44) title:@"Найти на Genius"
-                                action:@selector(openGeniusLyrics) fill:LunavoAccentCard];
-          search.accessibilityLabel=@"Найти текст на сайте Genius";
         }
         pos=g.y+g.h;
       }
@@ -4426,14 +4420,6 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   lyricState=LyricSearching;
   [self draw];
   if(s3Playback)[self maybeAutoFckLyrics];else [self loadLyrics];
-}
-- (NSURL *)geniusURL {
-  return geniusLyricsURL(lyricTrackTitle(track),lyricString(get(arr(get(track,@"artists")).firstObject,@"name")));
-}
-- (void)openGeniusLyrics {
-  NSURL *url=[self geniusURL];
-  if(page==Lyrics&&lyricState==LyricMissing&&!loading&&!localPlaybackPath.length&&!lines.count&&url)
-    [[UIApplication sharedApplication] openURL:url options:[NSDictionary new] completionHandler:nil];
 }
 - (void)openUnisonCredit:(NSString *)creditKey {
   if(unisonLyricsEnabled&&page==Lyrics&&lines.count&&[lyricsSource isEqualToString:@"Unison"]&&extraLyricCredits[creditKey])

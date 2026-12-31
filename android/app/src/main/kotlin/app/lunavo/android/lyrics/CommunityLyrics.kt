@@ -33,10 +33,6 @@ internal fun Lyrics.canReadCache(ageMs: Long, recording: String, force: Boolean 
     else -> credit == null
 }
 
-internal fun geniusSearchUrl(title: String, artist: String): String? =
-    if (title.isBlank() || artist.isBlank()) null else "https://genius.com/search".toHttpUrl().newBuilder()
-        .addQueryParameter("q", "${artist.trim()} ${title.trim()}").build().toString()
-
 internal fun communityUrl(provider: String, title: String, artist: String, album: String, seconds: Float): String {
     require(provider == "Kugou" || provider == "Unison")
     val kugou = provider == "Kugou"

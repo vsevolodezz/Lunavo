@@ -33,11 +33,10 @@ int main(void){
      ![lyricTrackTitle(@{@"title":title}) isEqualToString:title]||
      ![lyricTrackTitle(@{@"title":title,@"version":@"  "}) isEqualToString:title]||
      lyricTrackTitle(@{@"version":@"Live"}))return 16;
-  if(![geniusLyricsURL(versioned,artist).absoluteString isEqualToString:@"https://genius.com/search?q=K%2BQ%20A%26B%20%28Live%20%26%20New%29"]||
-     ![extraLyricsURL(NO,versioned,artist,album,71.8).query hasPrefix:@"s=A%26B%20%28Live%20%26%20New%29&"])return 17;
+  if(![extraLyricsURL(NO,versioned,artist,album,71.8).query hasPrefix:@"s=A%26B%20%28Live%20%26%20New%29&"])return 17;
   NSURL *u=extraLyricsURL(NO,title,artist,album,71.8);
   if(![u.host isEqualToString:@"api.betterlyrics.org"]||![u.query isEqualToString:@"s=A%26B&a=K%2BQ&d=72&al=Only%3F%23"])return 2;
-  if(![geniusLyricsURL(title,artist).absoluteString isEqualToString:@"https://genius.com/search?q=K%2BQ%20A%26B"]||geniusLyricsURL(@"",artist)||extraLyricsURL(NO,title,artist,nil,0))return 3;
+  if(extraLyricsURL(NO,@"",artist,nil,72)||extraLyricsURL(NO,title,artist,nil,0))return 3;
   NSString *raw=@"[ti:a&b]\n[ar:K+Q]\n[al:Only?#]\n[00:02.30]Artificial first marker\n[01:10.20]Second fixture marker";
   NSDictionary *valid=@{@"provider":@"kugou",@"lyrics":raw};
   if(![get(externalLyricResult(valid,NO,title,artist,album,72),@"raw") isEqualToString:raw])return 4;

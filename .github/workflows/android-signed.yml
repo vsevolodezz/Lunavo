@@ -12,7 +12,7 @@ on:
         description: Expected APK versionCode (increase with each update)
         required: true
         type: string
-        default: '29'
+        default: '30'
 
   workflow_call:
     inputs:

@@ -378,31 +378,6 @@ fn lyrics_message(
         Ok => None,
     }
 }
-fn can_search_genius(same: bool, status: ym_services::LyricsStatus, empty: bool) -> bool {
-    use ym_services::LyricsStatus::*;
-    same && empty && matches!(status, NotFound | Error | Ok)
-}
-
-fn genius_search(title: &str, artist: &str) -> Option<reqwest::Url> {
-    if title.trim().is_empty() || artist.trim().is_empty() { return None; }
-    reqwest::Url::parse_with_params("https://genius.com/search", &[("q", format!("{} {}", artist.trim(), title.trim()))]).ok()
-}
-
-#[test]
-fn genius_search_is_one_encoded_query() {
-    let url = genius_search("Проверка (live) #2", "A & B").unwrap();
-    assert_eq!(url.host_str(), Some("genius.com"));
-    assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("q".into(), "A & B Проверка (live) #2".into())]);
-    assert!(url.fragment().is_none());
-    assert!(genius_search("", "A").is_none());
-    use ym_services::LyricsStatus::*;
-    assert!(can_search_genius(true, Error, true));
-    assert!(can_search_genius(true, NotFound, true));
-    assert!(!can_search_genius(true, Loading, true));
-    assert!(!can_search_genius(false, Error, true));
-    assert!(!can_search_genius(true, Ok, false));
-}
-
 fn luminance(color: Color32) -> f32 {
     let c = Rgba::from(color);
     0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
@@ -1257,11 +1232,6 @@ impl App {
                 }
                 ui.colored_label(ink, message);
             });
-            if can_search_genius(same, l.status, l.lines.is_empty())
-                && let Some(track) = &now.track
-                && let Some(url) = genius_search(&ym_services::lyrics::query_for(track).title, &track.artists) {
-                ui.hyperlink_to("Найти на Genius", url.as_str());
-            }
             return;
         }
         if let Some(credit) = &l.unison_credit {

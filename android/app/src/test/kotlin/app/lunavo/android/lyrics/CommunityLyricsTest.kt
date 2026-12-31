@@ -12,17 +12,13 @@ class CommunityLyricsTest {
     private val artist = "Тест / QA"
     private val album = "A#1"
 
-    @Test fun exactLookupAndGeniusLinksEncodeInputAsData() {
+    @Test fun exactProviderLookupEncodesInputAsData() {
         for (provider in listOf("Kugou", "Unison")) {
             val url = communityUrl(provider, title, artist, album, 61.6f).toHttpUrl()
             val keys = if (provider == "Kugou") listOf("s", "a", "al", "d") else listOf("song", "artist", "album", "duration")
             assertEquals(listOf(title, artist, album, "62"), keys.map(url::queryParameter))
             assertNull(url.fragment)
         }
-        val url = geniusSearchUrl(title, artist)!!.toHttpUrl()
-        assertEquals("genius.com", url.host)
-        assertEquals("$artist $title", url.queryParameter("q"))
-        assertNull(geniusSearchUrl("", artist))
     }
 
     private fun kugou(text: String) = parseKugou(buildJsonObject { put("provider", "kugou"); put("lyrics", text) },

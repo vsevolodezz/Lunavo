@@ -31,10 +31,6 @@ static NSString *lyricTrackTitle(id row) {
 static BOOL lyricQueryOK(NSString *title, NSString *artist) {
   return title.length && title.length<=512 && artist.length && artist.length<=512;
 }
-static NSURL *geniusLyricsURL(NSString *title,NSString *artist) {
-  if(!lyricQueryOK(title,artist))return nil;
-  return [NSURL URLWithString:F(@"https://genius.com/search?q=%@",esc(F(@"%@ %@",artist,title)))];
-}
 static NSURL *extraLyricsURL(BOOL unison,NSString *title,NSString *artist,NSString *album,double duration) {
   if((unison&&!unisonLyricsEnabled)||!lyricQueryOK(title,artist)||!(duration>=1&&duration<86400)||album.length>512)return nil;
   NSString *url = unison ? F(@"https://unison.betterlyrics.org/lyrics?song=%@&artist=%@&duration=%.0f",esc(title),esc(artist),duration)

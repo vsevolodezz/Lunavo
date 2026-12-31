@@ -79,7 +79,6 @@ import app.lunavo.android.lyrics.LyricsState
 import app.lunavo.android.lyrics.LyricsQuery
 import app.lunavo.android.lyrics.LyricsMode
 import app.lunavo.android.lyrics.UnisonCredit
-import app.lunavo.android.lyrics.geniusSearchUrl
 import app.lunavo.android.playback.PlayerConnection
 import kotlin.math.PI
 import kotlin.math.abs
@@ -146,12 +145,10 @@ fun LyricsView(track: Track, app: App, playing: Boolean, modifier: Modifier = Mo
                     }
                 }
             }
-            result is LyricsState.Missing && result.query == query -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                EmptyState(icon = "lyrics", title = "Текст не найден", shape = Shapes.Flower6,
-                    actionText = "Повторить", onAction = { request(true) })
-                val title = if (track.version.isBlank()) track.title else "${track.title} (${track.version})"
-                geniusSearchUrl(title, track.artists)?.let { LyricsLink("Найти на Genius", it) }
-            }
+            result is LyricsState.Missing && result.query == query -> EmptyState(
+                icon = "lyrics", title = "Текст не найден", shape = Shapes.Flower6,
+                actionText = "Повторить", onAction = { request(true) },
+            )
             else -> LoadingIndicator(Modifier.size(56.dp))
         }
     }
