@@ -15,5 +15,6 @@ int main(void) {
     if (!(a >= 0 && a <= 1))
       return 5;
   }
+  if(lyricTapRowHeight(10)!=44||lyricTapRowHeight(32)!=44||lyricTapRowHeight(91)!=103)return 6;
   return 0;
 }

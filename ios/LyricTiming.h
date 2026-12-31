@@ -15,3 +15,7 @@ static double blendWord(double now, double start, double end) {
 static double lineTravel(double distance) {
   return limitTime((distance < 0 ? -distance : distance) / 1150., 0.18, 0.28);
 }
+/* At least a 44pt target even for a short inactive line. */
+static inline double lyricTapRowHeight(double textHeight){
+  return textHeight+12>44?textHeight+12:44;
+}

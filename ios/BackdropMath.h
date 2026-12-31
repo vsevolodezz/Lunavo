@@ -38,3 +38,14 @@ static inline void backdropPixel(const unsigned char *src,int sw,int sh,int mode
   for(int i=0;i<3;i++)out[i]=(unsigned char)(bgLimit(l+(c[i]-l)*sat+n,0,1)*255+.5);
   out[3]=255;
 }
+
+/* Cover hue stays visible near artwork; fade into the user's theme at the
+ * transport. A bounded contribution keeps lyrics/control contrast readable. */
+static inline void editorialBackdropPixel(unsigned char *pixel,int surface,int seed,int dark,double y){
+  double amount=(dark?.24:.18)-(dark?.16:.11)*bgLimit(y,0,1);
+  for(int c=0;c<3;c++){
+    int shift=16-8*c,base=(surface>>shift)&255;
+    double cover=seed?pixel[c]*.55+((seed>>shift)&255)*.45:pixel[c];
+    pixel[c]=(unsigned char)(base+(cover-base)*amount+.5);
+  }
+}

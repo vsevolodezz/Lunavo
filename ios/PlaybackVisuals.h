@@ -24,15 +24,16 @@ static CGContextRef backdropTexture(UIImage *image,double blur,NSInteger mode){
   UIImageView *coverView;
   UIImage *lastSource;
   NSInteger lastMode,lastRevision;
+  BOOL lastEditorial;int lastTintSeed;
   double lastBlur,lastRenderedAt,lastRenderedPhase,lastRenderedFlow,lastWidth,lastHeight;
   CGContextRef texture;
 }
-- (void)configure:(UIImage *)image mode:(NSInteger)mode blur:(double)blur full:(BOOL)full phase:(double)phase flow:(double)flow;
+- (void)configure:(UIImage *)image mode:(NSInteger)mode blur:(double)blur full:(BOOL)full editorial:(BOOL)editorial tint:(int)tint phase:(double)phase flow:(double)flow;
 - (void)drift:(double)phase amount:(double)amount blur:(double)blur;
 - (UIView *)frozenView;
 @end
 @implementation LunavoBackdrop
-- (void)configure:(UIImage *)image mode:(NSInteger)mode blur:(double)blur full:(BOOL)full phase:(double)phase flow:(double)flow {
+- (void)configure:(UIImage *)image mode:(NSInteger)mode blur:(double)blur full:(BOOL)full editorial:(BOOL)editorial tint:(int)tint phase:(double)phase flow:(double)flow {
   if(!motionView){
     self.userInteractionEnabled=0;self.clipsToBounds=1;
     motionView=[UIView new];motionView.userInteractionEnabled=0;[self addSubview:motionView];
@@ -46,7 +47,9 @@ static CGContextRef backdropTexture(UIImage *image,double blur,NSInteger mode){
     lastSource=image;lastMode=mode;lastBlur=blur;lastRevision=materialRevision;lastRenderedAt=0;
     if(!texture)coverView.image=nil;
   }
-  self.alpha=full?1:materialDark?.30:.35;veil.backgroundColor=visualColor(materialRoles[Surface],full?(materialDark?.62:.55):0);
+  if(lastEditorial!=editorial||lastTintSeed!=tint){lastEditorial=editorial;lastTintSeed=tint;lastRenderedAt=0;}
+  self.alpha=full?1:materialDark?.30:.35;
+  veil.backgroundColor=visualColor(materialRoles[Surface],full&&!editorial?(materialDark?.62:.55):0);
   // Build the first target frame at the current phase and configured flow,
   // never at a different zero-flow texture before playback paints again.
   if(lastRenderedAt==0)[self drift:phase amount:flow blur:mode==2?1:blur];
@@ -67,8 +70,11 @@ static CGContextRef backdropTexture(UIImage *image,double blur,NSInteger mode){
   CGContextRef dst=rgbBitmap(ow,oh);if(!dst)return;
   unsigned char *pixels=CGBitmapContextGetData(dst);if(!pixels){CGContextRelease(dst);return;}
   double time=phase;
-  for(int y=0;y<oh;y++)for(int x=0;x<ow;x++)backdropPixel(src,sw,sh,(int)lastMode,lastBlur,amount,time,w/h,
-       (x+.5)/ow,(y+.5)/oh,(x+.5)*w/ow,(y+.5)*h/oh,pixels+4*(y*ow+x));
+  for(int y=0;y<oh;y++)for(int x=0;x<ow;x++){
+    unsigned char *pixel=pixels+4*(y*ow+x);
+    backdropPixel(src,sw,sh,(int)lastMode,lastBlur,amount,time,w/h,(x+.5)/ow,(y+.5)/oh,(x+.5)*w/ow,(y+.5)*h/oh,pixel);
+    if(lastEditorial)editorialBackdropPixel(pixel,materialRoles[Surface],lastTintSeed,materialDark,(y+.5)/oh);
+  }
   coverView.image=imageFromBitmap(dst);lastRenderedAt=now;lastRenderedPhase=time;lastRenderedFlow=amount;
 }
 - (UIView *)frozenView {

@@ -56,6 +56,12 @@ int main(void){
   assert(coverSizedComponent("100x100")&&coverSizedComponent("orig")&&!coverSizedComponent("broken")&&!coverSizedComponent("100x200")&&!coverSizedComponent("99x99?"));
   assert(coverReplyCurrent(5,5,1,1)&&!coverReplyCurrent(5,6,1,1)&&!coverReplyCurrent(5,5,0,1)&&!coverReplyCurrent(5,5,1,0));
   assert(coverBetter(1280,1280,1000,1000)&&!coverBetter(1000,1000,1280,1280)&&coverBetter(1000,1000,400,400)&&!coverBetter(400,400,400,400)&&!coverBetter(500,200,400,400)&&!coverBetter(100,100,0,0));
+  unsigned char topTint[]={255,255,255,255},bottomTint[]={255,255,255,255},lightTint[]={0,0,0,255};
+  editorialBackdropPixel(topTint,0x15151c,0xd78f32,1,0);
+  editorialBackdropPixel(bottomTint,0x15151c,0xd78f32,1,1);
+  editorialBackdropPixel(lightTint,0xfefeff,0x171523,0,0);
+  assert(topTint[0]>bottomTint[0]&&topTint[0]>topTint[2]&&topTint[0]<80&&topTint[3]==255);
+  assert(lightTint[0]>=208&&lightTint[1]>=208&&lightTint[2]>=208&&lightTint[3]==255);
   assert(playbackFraction(25,100)==.25 && playbackFraction(120,100)==1);
   assert(playbackFraction(-1,100)==0 && playbackFraction(1,0)==0);
   assert(playbackFraction(NAN,100)==0);
@@ -100,11 +106,17 @@ int main(void){
     assert(c-110+48<c-32&&c+32<c+62);
     double fw=screen-32,step=fw*.19;
     assert(46<=fw/2-step-24&&fw/2-step+24<=fw/2-28&&fw/2+step+24<=fw-46);
+    for(int safe=500;safe<=950;safe++){
+      double extra=nowFooterExtra(safe);
+      assert(extra>=0&&extra<=34);
+      assert(164+extra*.83+22<=154+extra*.83+44);
+      assert(81+extra*.23+28<=110+extra*.56&&110+extra*.56+44<=154+extra*.83);
+    }
     for(int h=170;h<=900;h+=3)for(int font=1;font<=4;font++){
       double title=36*font,artist=21*font;
       NowLayout n=nowLayout(w,h,title,artist);
       assert(n.cover>=72&&n.cover<=w-12&&n.coverY+n.cover<n.titleY);
-      assert(n.titleY+title+artist+26<=n.contentHeight);
+      assert(n.titleY+title+artist+24<=n.contentHeight);
       assert(n.contentHeight<=h+.001||n.cover==72);
     }
   }

@@ -36,12 +36,15 @@ static WaveLayout waveLayout(double w){
  * line even for an original recording so changing versions never moves the art. */
 typedef struct { double cover,coverY,titleY,contentHeight; } NowLayout;
 static NowLayout nowLayout(double w,double h,double titleH,double artistH){
-  double meta=12+titleH+2+artistH+4+20+6,side=w-12;
+  double meta=12+titleH+2+artistH+4+18+4,side=w-12;
   if(side>420)side=420;
   if(side>h-meta-4)side=h-meta-4;
   if(side<72)side=72;
-  double y=(h-side-meta)*.5;if(y<2)y=2;
+  double y=(h-side-meta)*.62;if(y<2)y=2;
   return (NowLayout){side,y,y+side+12,y+side+meta};
+}
+static inline double nowFooterExtra(double safeHeight){
+  double extra=(safeHeight-620)*.32;return extra<0?0:extra>34?34:extra;
 }
 static double clampScrollOffset(double y,double content,double viewport){
   double limit=content-viewport;

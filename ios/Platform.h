@@ -401,6 +401,7 @@ enum {UIAlertControllerStyleAlert=1,UIAlertActionStyleDefault=0};
 @end
 @interface MPVolumeView : UIView
 @property BOOL showsVolumeSlider;
+- (void)setVolumeThumbImage:(UIImage *)image forState:(NSUInteger)state;
 @end
 @interface UIDocumentPickerViewController : UIViewController
 - (instancetype)initWithDocumentTypes:(NSArray *)types inMode:(NSUInteger)mode;

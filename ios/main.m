@@ -455,6 +455,11 @@ static UIImage *controlImage(NSString *name,double height){
   return [UIImage systemImageNamed:name withConfiguration:
     [UIImageSymbolConfiguration configurationWithPointSize:point weight:5]];
 }
+static UIImage *editorialControlImage(NSString *name,double height){
+  return [UIImage systemImageNamed:name withConfiguration:
+    [UIImageSymbolConfiguration configurationWithPointSize:height>=56?24:19 weight:4]];
+}
+
 #import "TrackMenuUI.h"
 @interface LunavoWaveHalo : UIView
 @end
@@ -588,7 +593,10 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   NSCache *imageCache;
   NSMutableSet *pendingThumbs;
   NSTimer *lyricsClock;
-  NSMutableArray *lyricViews;
+  NSMutableArray *lyricViews,*lyricJumpButtons;
+  UIFont *lyricIdleFont,*lyricActiveFont;
+  UIView *lyricCreditsPanel;
+  double lyricRowsStart,lyricRowsEnd;
   NSArray *displayedRows,*renderedLyricLines,*renderedLyricTimes;NSInteger renderedLyricEpoch;
   BOOL followAgain;
   double followAt, scrollStart, scrollFrom, scrollTo, scrollTime, lastPaint;
@@ -864,9 +872,18 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [b setImage:controlImage(name,r.size.height) forState:0];
   return b;
 }
+- (UIButton *)editorialIcon:(UIView *)parent rect:(CGRect)r name:(NSString *)name action:(SEL)action fill:(int)fill {
+  UIButton *b=[self button:parent rect:r title:nil action:action fill:fill];
+  [b setImage:editorialControlImage(name,r.size.height) forState:0];return b;
+}
+- (BOOL)hideNowStatus:(NSString *)s {
+  return !s.length||[s isEqualToString:@"Яндекс Музыка"]||
+    [s isEqualToString:@"Играет версия без цензуры"]||[s isEqualToString:@"Версия без цензуры"];
+}
 - (void)notify:(NSString *)s {
   message = s;
   status.text = s;
+  if(page==Now)status.hidden=[self hideNowStatus:s];
   BOOL full=page==Now||page==Lyrics||(page==Queue&&queuePanel);
   if(status&&!full&&body&&renderedPage==page&&headerStatusVisible!=(s.length>0)){
     headerStatusVisible=s.length>0;
@@ -1196,8 +1213,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   playButton.backgroundColor=waveButton.backgroundColor=activeNav.backgroundColor=accent;
   progress.thumbTintColor=accent;systemVolumeView.tintColor=accent;
   if(progress){
-    UIImage *thumb=[[UIImage systemImageNamed:@"capsule.portrait.fill"
-      withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:6]]
+    UIImage *thumb=[[UIImage systemImageNamed:seekRibbon.editorial?@"circle.fill":@"capsule.portrait.fill"
+      withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:seekRibbon.editorial?10:16 weight:seekRibbon.editorial?4:6]]
       imageWithTintColor:accent renderingMode:1];
     [progress setThumbImage:thumb forState:0];
     CGRect tr=[progress trackRectForBounds:progress.bounds];
@@ -1205,6 +1222,11 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     CGRect to=[progress thumbRectForBounds:progress.bounds trackRect:tr value:1];
     seekRibbon.leftInset=from.origin.x+from.size.width/2;
     seekRibbon.rightInset=progress.bounds.size.width-to.origin.x-to.size.width/2;
+  }
+  if(systemVolumeView){
+    UIImage *thumb=[[UIImage systemImageNamed:@"circle.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:4]]
+        imageWithTintColor:accent renderingMode:1];
+    [systemVolumeView setVolumeThumbImage:thumb forState:0];
   }
   timerLabel.textColor=accent;
   [ribbon setNeedsDisplay];[seekRibbon setNeedsDisplay];
@@ -1216,7 +1238,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     backdrop.frame=self.view.bounds;
     NSInteger mode=!full&&visualBackdrop==1?0:visualBackdrop;
     backdrop.hidden=(!full&&!visualAtmosphere)||(!backdropCover&&mode!=2);
-    if(!backdrop.hidden)[backdrop configure:backdropCover mode:mode blur:full?visualBlur:1 full:full
+    if(!backdrop.hidden)[backdrop configure:backdropCover mode:mode blur:full?visualBlur:1 full:full editorial:page==Now||page==Lyrics tint:mode==2?0:coverSeed
       phase:visualPhase*(.15+.85*visualDrift) flow:UIAccessibilityIsReduceMotionEnabled()?0:visualDrift];
   }
 }
@@ -1396,7 +1418,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   self.view.backgroundColor = rgb(LunavoCanvas);
   [lyricsClock invalidate];
   lyricsClock = nil;
-  lyricViews = nil;
+  lyricViews=lyricJumpButtons=nil;lyricCreditsPanel=nil;lyricIdleFont=lyricActiveFont=nil;
   thumbs = [NSMutableArray new];
   images = [NSMutableArray new];
   if(miniDragging){miniDragging=0;miniPendingStep=0;[miniMotionClock invalidate];miniMotionClock=nil;
@@ -1417,25 +1439,31 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   double w = width - 36, y = top + 8;
   BOOL full = page == Now || page == Lyrics || (page == Queue && queuePanel);
   if (full) {
-    [self icon:self.view rect:R(12,y,44,44) name:@"chevron.down" action:@selector(close)
+    [self editorialIcon:self.view rect:R(12,y,44,44) name:@"chevron.down" action:@selector(close)
           fill:0].accessibilityLabel = @"Свернуть";
     NSArray *titles = @[ @"Текст", @"Очередь" ];
     NSInteger pages[] = { Lyrics, Queue };
     double cell = (width - 120) / 2;
     if (cell > 105) cell = 105;
     UIView *tabs=[UIView new];tabs.frame=R((width-2*cell)/2,y,2*cell,44);
-    tabs.backgroundColor=rgb(LunavoMutedPanel);rounded(tabs,15);[self.view addSubview:tabs];
-    for (NSInteger i = 0; i < 2; i++) {
-      UIButton *b = [self button:tabs rect:R(i*cell,0,cell,44)
-                       title:i==0?nil:titles[i] action:@selector(panel:)
-                        fill:page == pages[i] ? LunavoSecondaryPanel : 0];
-      rounded(b,13);
+    UIView *pill=[UIView new];pill.frame=R(0,5,2*cell,34);
+    pill.backgroundColor=visualColor(materialRoles[SurfaceContainer],.58);
+    rounded(pill,12);pill.userInteractionEnabled=0;[tabs addSubview:pill];[self.view addSubview:tabs];
+    for(NSInteger i=0;i<2;i++){
+      if(page==pages[i]){
+        UIView *selection=[UIView new];selection.frame=R(i*cell+2,7,cell-4,30);
+        selection.backgroundColor=visualColor(materialRoles[OnSurface],materialDark?.14:.10);
+        rounded(selection,10);selection.userInteractionEnabled=0;[tabs addSubview:selection];
+      }
+      UIButton *b=[self button:tabs rect:R(i*cell,0,cell,44)
+                       title:i==0?nil:titles[i] action:@selector(panel:) fill:0];
+      b.titleLabel.font=[UIFont systemFontOfSize:14 weight:.20];
       if(i==0){
-        int ink=page==Lyrics?LunavoOnSecondaryPanel:LunavoInk;
+        int ink=LunavoInk;
         double x=(cell-3-66)/2;
-        lyricsGlyph(b,R(x,13,18,18),ink);
-        UILabel *caption=label(b,R(x+22,0,44,44),titles[i],15,ink);
-        caption.font=[UIFont systemFontOfSize:15 weight:.35];caption.textAlignment=1;
+        lyricsGlyph(b,R(x+2,14,16,16),ink);
+        UILabel *caption=label(b,R(x+22,0,44,44),titles[i],14,ink);
+        caption.font=[UIFont systemFontOfSize:14 weight:.20];caption.textAlignment=1;
         caption.adjustsFontSizeToFitWidth=1;caption.minimumScaleFactor=.78;caption.isAccessibilityElement=0;
         b.accessibilityLabel=@"Текст песни";
       }
@@ -1462,12 +1490,14 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   } else {
     headerStatusVisible=message.length>0;
     status=label(self.view,R(20,y+44,w-4,20),message,13,LunavoMutedInk);
-    if(!full)status.hidden=!headerStatusVisible;
+    if(page==Now)status.hidden=[self hideNowStatus:message];
+    else if(!full)status.hidden=!headerStatusVisible;
   }
   double end = height - bottom - 6;
   if (full) {
     BOOL editorial=page==Now||page==Lyrics;
-    double footerH=editorial?(page==Now?198:154):124;
+    double extra=page==Now?nowFooterExtra(height-top-bottom):0;
+    double footerH=editorial?(page==Now?198+extra:154):124;
     end -= footerH+4;
     UIView *footer = [UIView new];
     footer.frame = R(16,end,width-32,footerH);
@@ -1489,18 +1519,23 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     durationLabel = label(footer,R(fw-60-inset,editorial?33:46,60,18),@"–:––",12,LunavoMutedInk);
     durationLabel.textAlignment=2;
     [self displayPosition];
-    double control=editorial?56:50,cy=editorial?81:91,step=editorial?fw*.19:86;
-    [self icon:footer rect:R(cx-step-24,cy-24,48,48) name:@"backward.end.fill"
-        action:@selector(prev) fill:editorial?0:LunavoRaisedPanel].accessibilityLabel=@"Предыдущий трек";
+    double control=editorial?56:50,cy=editorial?81+extra*.23:91,step=editorial?fw*.19:86;
+    UIButton *previousButton=[self icon:footer rect:R(cx-step-24,cy-24,48,48) name:@"backward.end.fill"
+        action:@selector(prev) fill:editorial?0:LunavoRaisedPanel];previousButton.accessibilityLabel=@"Предыдущий трек";
     playButton=[self icon:footer rect:R(cx-control/2,cy-control/2,control,control)
         name:wantsPlay?@"pause.fill":@"play.fill" action:@selector(toggle) fill:LunavoAccent];
     playButton.accessibilityLabel=wantsPlay?@"Пауза":@"Воспроизвести";
-    [self icon:footer rect:R(cx+step-24,cy-24,48,48) name:@"forward.end.fill"
-        action:@selector(next) fill:editorial?0:LunavoRaisedPanel].accessibilityLabel=@"Следующий трек";
+    UIButton *nextButton=[self icon:footer rect:R(cx+step-24,cy-24,48,48) name:@"forward.end.fill"
+        action:@selector(next) fill:editorial?0:LunavoRaisedPanel];nextButton.accessibilityLabel=@"Следующий трек";
+    if(editorial){
+      [previousButton setImage:editorialControlImage(@"backward.end.fill",48) forState:0];
+      [playButton setImage:editorialControlImage(wantsPlay?@"pause.fill":@"play.fill",control) forState:0];
+      [nextButton setImage:editorialControlImage(@"forward.end.fill",48) forState:0];
+    }
     if(editorial) {
-      [self icon:footer rect:R(2,cy-22,44,44) name:@"shuffle" action:@selector(shuffle) fill:0].accessibilityLabel=@"Перемешать";
+      [self editorialIcon:footer rect:R(2,cy-22,44,44) name:@"shuffle" action:@selector(shuffle) fill:0].accessibilityLabel=@"Перемешать";
       TrackRepeatMode repeat=[self playbackRepeatMode];
-      UIButton *loopButton=[self icon:footer rect:R(fw-46,cy-22,44,44) name:repeat==RepeatOne?@"repeat.1":@"repeat" action:@selector(loop) fill:repeat==RepeatOff?0:LunavoSecondaryPanel];
+      UIButton *loopButton=[self editorialIcon:footer rect:R(fw-46,cy-22,44,44) name:repeat==RepeatOne?@"repeat.1":@"repeat" action:@selector(loop) fill:repeat==RepeatOff?0:LunavoSecondaryPanel];
       loopButton.accessibilityLabel=repeat==RepeatOne?@"Повторять трек":repeat==RepeatAll?@"Повторять очередь":@"Повтор выключен";
       if(repeat!=RepeatOff)loopButton.accessibilityTraits|=UIAccessibilityTraitSelected;
       NSString *tid=sid(track);BOOL saving=[saveID isEqualToString:tid],saved=[self savedEntry:tid]!=nil;
@@ -1509,19 +1544,19 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       NSInteger count=accountTrack+canDislike+canSave;
       if(count){
         double cell=fw/(count+1),x=cell;
-        if(accountTrack){BOOL likedNow=[self liked];UIButton *b=[self icon:footer rect:R(x-22,110,44,44)
+        if(accountTrack){BOOL likedNow=[self liked];UIButton *b=[self editorialIcon:footer rect:R(x-22,110+extra*.56,44,44)
             name:likedNow?@"heart.fill":@"heart" action:@selector(like) fill:0];x+=cell;
           b.accessibilityLabel=@"Мне нравится";if(likedNow){b.tintColor=rgb(LunavoAccent);b.accessibilityTraits|=UIAccessibilityTraitSelected;}}
-        if(canDislike){BOOL disliked=[self trackDisliked:track];UIButton *b=[self icon:footer rect:R(x-22,110,44,44)
+        if(canDislike){BOOL disliked=[self trackDisliked:track];UIButton *b=[self editorialIcon:footer rect:R(x-22,110+extra*.56,44,44)
             name:disliked?@"hand.thumbsdown.fill":@"hand.thumbsdown" action:@selector(dislikeCurrent) fill:0];x+=cell;
           b.accessibilityLabel=disliked?@"Отменить дизлайк":@"Не рекомендовать";if(disliked){b.tintColor=rgb(LunavoAccent);b.accessibilityTraits|=UIAccessibilityTraitSelected;}}
-        if(canSave)[self icon:footer rect:R(x-22,110,44,44) name:saving?@"xmark.circle":saved?@"trash":@"arrow.down.to.line"
+        if(canSave)[self editorialIcon:footer rect:R(x-22,110+extra*.56,44,44) name:saving?@"xmark.circle":saved?@"trash":@"arrow.down.to.line"
             action:@selector(saveCurrent) fill:0].accessibilityLabel=saving?@"Отменить загрузку":saved?@"Удалить из сохранённых":@"Сохранить офлайн";
       }
       if(page==Now){
         SystemVolumeLayout vol=systemVolumeLayout(fw-12);
-        symbolView(footer,R(6,164,22,22),@"speaker.wave.2.fill",LunavoMutedInk);
-        systemVolumeView=[MPVolumeView new];systemVolumeView.frame=R(6+vol.x,154,vol.width,vol.height);
+        symbolView(footer,R(6,164+extra*.83,22,22),@"speaker.wave.2.fill",LunavoMutedInk);
+        systemVolumeView=[MPVolumeView new];systemVolumeView.frame=R(6+vol.x,154+extra*.83,vol.width,vol.height);
         systemVolumeView.showsVolumeSlider=1;systemVolumeView.tintColor=rgb(LunavoAccent);[footer addSubview:systemVolumeView];
       }
     }
@@ -1591,7 +1626,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
           .accessibilityLabel=@"Следующий трек";
     }
   }
-  double bodyTop=y+(page==Lyrics?118:full?72:(headerStatusVisible?66:44));
+  double bodyTop=y+(page==Lyrics?118:page==Now?68:full?72:(headerStatusVisible?66:44));
   double bannerHeight=iosUpdateBannerHeight(full,updateVersion.length>0);
   if(bannerHeight){
     updateBanner=[UIView new];updateBanner.frame=R(18,bodyTop,w,bannerHeight);
@@ -2049,8 +2084,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (page == Now) {
     double textW=w-16;
     UIFontMetrics *metrics=[UIFontMetrics defaultMetrics];
-    UIFont *titleFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:30 weight:.68]];
-    UIFont *artistFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:17 weight:.2]];
+    UIFont *titleFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:28 weight:.52]];
+    UIFont *artistFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:16 weight:.12]];
     UILabel *title=label(body,R(8,0,textW,40),str(get(track,@"title")),30,LunavoInk);
     UILabel *artist=label(body,R(8,0,textW,24),artists(track),17,LunavoMutedInk);
     title.font=titleFont;artist.font=artistFont;title.numberOfLines=2;artist.numberOfLines=2;
@@ -2064,8 +2099,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       artButton.accessibilityLabel=F(@"Меню трека · %@",str(get(track,@"title")));}
     title.frame=R(8,layout.titleY,textW,titleH);
     artist.frame=R(8,layout.titleY+titleH+2,textW,artistH);
-    nowBadge=label(body,R(8,artist.frame.origin.y+artistH+4,80,20),@"Заменено",12,LunavoOnSecondaryPanel);
-    nowBadge.textAlignment=1;nowBadge.backgroundColor=rgb(LunavoSecondaryPanel);rounded(nowBadge,9);
+    nowBadge=label(body,R(8,artist.frame.origin.y+artistH+4,80,18),@"Заменено",12,LunavoOnSecondaryPanel);
+    nowBadge.textAlignment=1;nowBadge.backgroundColor=visualColor(materialRoles[OnSurface],materialDark?.15:.10);nowBadge.textColor=rgb(LunavoInk);rounded(nowBadge,9);
     nowBadge.accessibilityLabel=@"Версия без цензуры";nowBadge.hidden=[self versionBadge]==0;
     pos=layout.contentHeight;body.scrollEnabled=pos>h;[self requestHighResCover];
   }
@@ -2108,41 +2143,41 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       lyricFocusBar.userInteractionEnabled=0;lyricFocusBar.hidden=1;[body addSubview:lyricFocusBar];
     }
     double lx=times.count?16:6,lyricWidth=w-lx-6;
-    UIFont *lyricFont=[[UIFontMetrics defaultMetrics] scaledFontForFont:[UIFont systemFontOfSize:times.count?29:25 weight:times.count?.61:.35]];
-    for (NSUInteger i = 0; i < lines.count; i++) {
-      UILabel *base =
-          label(body, R(lx,pos,lyricWidth,32), lines[i], 25, LunavoInk);
-      base.numberOfLines = 0;base.font=lyricFont;
-      double rowHeight = [base sizeThatFits:(CGSize){lyricWidth,10000}].height + 4;
-      base.frame = R(lx,pos,lyricWidth,rowHeight);
-      if (times.count) {
-        base.alpha = 0.62;base.isAccessibilityElement=0;
-        UILabel *highlight = label(body, base.frame, lines[i], 25, LunavoAccent);
-        highlight.numberOfLines = 0;highlight.font=lyricFont;highlight.isAccessibilityElement=0;
-        highlight.alpha = 0;
-        [lyricViews addObject:highlight];
-        UIButton *jump = [self button:body
-                                 rect:R(0, pos - 8, w, rowHeight + 16)
-                                title:nil
-                               action:@selector(jumpToLine:)
-                                 fill:0];
-        jump.tag = i;
-        jump.accessibilityLabel =
-            F(@"%@ · %@", clockText([times[i] doubleValue]), lines[i]);
+    UIFontMetrics *metrics=[UIFontMetrics defaultMetrics];
+    lyricIdleFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:20 weight:.05]];
+    lyricActiveFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:28 weight:.55]];
+    UIFont *plainFont=[metrics scaledFontForFont:[UIFont systemFontOfSize:25 weight:.35]];
+    lyricJumpButtons=[NSMutableArray new];lyricRowsStart=pos;
+    for(NSUInteger i=0;i<lines.count;i++){
+      UILabel *line=label(body,R(lx,pos,lyricWidth,32),lines[i],20,times.count?LunavoMutedInk:LunavoInk);
+      line.numberOfLines=0;line.font=times.count?lyricIdleFont:plainFont;
+      double textH=[line sizeThatFits:(CGSize){lyricWidth,10000}].height+4;
+      double rowH=times.count?lyricTapRowHeight(textH):textH+22;
+      line.frame=R(lx,pos+(rowH-textH)/2,lyricWidth,textH);
+      if(times.count){
+        line.isAccessibilityElement=0;[lyricViews addObject:line];
+        UIButton *jump=[self button:body rect:R(0,pos,w,rowH) title:nil action:@selector(jumpToLine:) fill:0];
+        jump.tag=i;jump.accessibilityLabel=F(@"%@ · %@",clockText([times[i] doubleValue]),lines[i]);
+        [lyricJumpButtons addObject:jump];
       }
-      pos += rowHeight + 22;
+      pos+=rowH+(times.count?8:0);
     }
+    lyricRowsEnd=pos;
+    /* Credit views stay linked and keep their positions relative to the last row. */
+    lyricCreditsPanel=[UIView new];double creditTop=pos;pos=0;
+    [body addSubview:lyricCreditsPanel];
     if(lines.count&&[lyricsSource isEqualToString:@"Kugou"]){
-      label(body,R(6,pos,w-12,32),@"Текст: Kugou · Better Lyrics",14,LunavoMutedInk);pos+=32;
+      label(lyricCreditsPanel,R(6,pos,w-12,32),@"Текст: Kugou · Better Lyrics",14,LunavoMutedInk);pos+=32;
     }
     if(lines.count&&[lyricsSource isEqualToString:@"Unison"]&&extraLyricCredits){
-      [self button:body rect:R(6,pos,w-12,44) title:@"Lyrics from Unison" action:@selector(openUnisonSong) fill:LunavoSecondaryPanel];pos+=50;
-      UIButton *contributor=[self button:body rect:R(6,pos,w-12,44) title:extraLyricCredits[@"credit"] action:@selector(openUnisonCurator) fill:LunavoSecondaryPanel];
+      [self button:lyricCreditsPanel rect:R(6,pos,w-12,44) title:@"Lyrics from Unison" action:@selector(openUnisonSong) fill:LunavoSecondaryPanel];pos+=50;
+      UIButton *contributor=[self button:lyricCreditsPanel rect:R(6,pos,w-12,44) title:extraLyricCredits[@"credit"] action:@selector(openUnisonCurator) fill:LunavoSecondaryPanel];
       contributor.titleLabel.numberOfLines=0;contributor.titleLabel.textAlignment=1;
       double creditHeight=[contributor.titleLabel sizeThatFits:(CGSize){w-36,1000}].height+16;
       contributor.frame=R(6,pos,w-12,creditHeight>44?creditHeight:44);
       contributor.accessibilityLabel=F(@"Пользователь Unison · %@",extraLyricCredits[@"credit"]);pos+=contributor.frame.size.height+6;
     }
+    lyricCreditsPanel.frame=R(0,creditTop,w,pos);pos+=creditTop;
     if (times.count) {
       pos += h * 0.45;
       [self syncLyricsClock];
@@ -4063,7 +4098,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [self updateMiniVersionLabel];
   [self updateWave];
   if(playButton){playButton.accessibilityLabel=wantsPlay?@"Пауза":@"Воспроизвести";
-    [playButton setImage:controlImage(wantsPlay?@"pause.fill":@"play.fill",playButton.bounds.size.height) forState:0];}
+    NSString *name=wantsPlay?@"pause.fill":@"play.fill";double size=playButton.bounds.size.height;
+    [playButton setImage:page==Now||page==Lyrics?editorialControlImage(name,size):controlImage(name,size) forState:0];}
   [self syncVisualClock];[self syncLyricsClock];[self displayPosition];
   [self publishPlaybackInfo];
 }
@@ -4384,7 +4420,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       double until = at + (end - start) * (len + 1.5) / total;
       double glow = blendWord(t, at, until);
       double lit = limitTime((t - at + 0.08) / 0.16, 0, 1);
-      int ink=lunavoLyricInk(materialRoles[OnSurface],materialRoles[Primary],lit,glow);
+      int ink=lunavoLyricInk(materialRoles[OnSurface],materialRoles[Primary],lit*.3,glow);
       UIColor *color=visualColor(ink,1);
       [styled addAttribute:NSForegroundColorAttributeName
                      value:color
@@ -4394,6 +4430,25 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     cursor += len + 1;
   }
   l.attributedText = styled;
+}
+- (void)layoutLyricRowsKeepingAnchor:(BOOL)keep {
+  if(!lyricViews.count||lyricViews.count!=lyricJumpButtons.count)return;
+  double width=body.bounds.size.width,y=lyricRowsStart,offset=body.contentOffset.y;
+  NSInteger anchor=-1;double anchorY=0;
+  if(keep)for(NSUInteger i=0;i<lyricViews.count;i++){
+    UILabel *line=lyricViews[i];
+    if(line.frame.origin.y+line.frame.size.height>offset){anchor=i;anchorY=line.frame.origin.y;break;}
+  }
+  for(NSUInteger i=0;i<lyricViews.count;i++){
+    UILabel *line=lyricViews[i];UIButton *jump=lyricJumpButtons[i];
+    double textH=line.frame.size.height,rowH=lyricTapRowHeight(textH);
+    line.frame=R(16,y+(rowH-textH)/2,width-22,textH);jump.frame=R(0,y,width,rowH);
+    y+=rowH+8;
+  }
+  double delta=y-lyricRowsEnd;lyricRowsEnd=y;
+  CGRect credit=lyricCreditsPanel.frame;credit.origin.y+=delta;lyricCreditsPanel.frame=credit;
+  body.contentSize=(CGSize){width,body.contentSize.height+delta};
+  if(anchor>=0){UILabel *line=lyricViews[anchor];body.contentOffset=(CGPoint){0,clampScrollOffset(offset+line.frame.origin.y-anchorY,body.contentSize.height,body.bounds.size.height)};}
 }
 - (void)followLyrics {
   if (page != Lyrics || !player || !times.count ||
@@ -4412,20 +4467,22 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSInteger current = lo - 1;
   BOOL changed = current != activeLine;
   if (changed) {
-    UILabel *before = activeLine >= 0 ? lyricViews[activeLine] : nil;
-    UILabel *after = current >= 0 ? lyricViews[current] : nil;
-    activeLine = current;
+    UILabel *before=activeLine>=0?lyricViews[activeLine]:nil;
+    UILabel *after=current>=0?lyricViews[current]:nil;
+    if(before){
+      before.attributedText=nil;before.font=lyricIdleFont;before.textColor=rgb(LunavoMutedInk);before.text=lines[activeLine];
+      CGRect rect=before.frame;rect.size.height=[before sizeThatFits:(CGSize){rect.size.width,10000}].height+4;before.frame=rect;
+      UIButton *jump=lyricJumpButtons[activeLine];jump.accessibilityTraits&=~UIAccessibilityTraitSelected;
+    }
+    if(after){
+      after.font=lyricActiveFont;after.textColor=rgb(LunavoInk);after.text=lines[current];
+      CGRect rect=after.frame;rect.size.height=[after sizeThatFits:(CGSize){rect.size.width,10000}].height+4;after.frame=rect;
+      UIButton *jump=lyricJumpButtons[current];jump.accessibilityTraits|=UIAccessibilityTraitSelected;
+    }
+    activeLine=current;
+    [self layoutLyricRowsKeepingAnchor:body.dragging||body.decelerating||clock<followAt];
     lyricFocusBar.hidden=after==nil;
     if(after)lyricFocusBar.frame=R(4,after.frame.origin.y+4,3,after.frame.size.height-8);
-    [UIView
-        animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.15
-                      delay:0
-                    options:6
-                 animations:^{
-                   before.alpha = 0;
-                   after.alpha = 1;
-                 }
-                 completion:nil];
   }
   [self paintWords:current time:t];
   if (body.dragging || body.decelerating) {
