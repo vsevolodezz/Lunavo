@@ -346,13 +346,20 @@ fn track_metadata_actual_egui_text_fits_without_overlap() {
                         };
                         let title_rect = painted(title, meta.title);
                         let artist_rect = painted(artist, meta.artist);
-                        assert!(!title_rect.intersects(artist_rect));
-                        assert!(artist_rect.bottom() <= meta.progress.top());
+                        // egui Rect::intersects includes edge-touching rectangles. Native font
+                        // line metrics may fill both clipped rows up to their common boundary;
+                        // require vertical non-overlap (equality is a zero-area intersection).
+                        assert!(title_rect.bottom() <= artist_rect.top(),
+                            "title/artist overlap at width={width}, dpi={dpi}: {title_rect:?} vs {artist_rect:?}");
+                        assert!(artist_rect.bottom() <= meta.progress.top(),
+                            "artist overlaps seek at width={width}, dpi={dpi}: {artist_rect:?} vs {:?}", meta.progress);
                         if let Some(badge) = meta.badge {
                             let actual = text.iter().find(|(t,_,_,_)| t=="Заменено").expect("real status paint").1;
                             assert!(badge.expand(1.).contains_rect(actual));
-                            assert!(!title_rect.intersects(actual) && !artist_rect.intersects(actual));
-                            assert!(actual.bottom() <= meta.progress.top());
+                            assert!(title_rect.bottom() <= actual.top() && artist_rect.right() <= actual.left(),
+                                "badge overlaps text at width={width}, dpi={dpi}: title={title_rect:?}, artist={artist_rect:?}, badge={actual:?}");
+                            assert!(actual.bottom() <= meta.progress.top(),
+                                "badge overlaps seek at width={width}, dpi={dpi}: {actual:?} vs {:?}", meta.progress);
                         } else {
                             assert!(!text.iter().any(|(t,_,_,_)| t=="Заменено"));
                         }
