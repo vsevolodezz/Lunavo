@@ -101,6 +101,22 @@ fn artist_exclusions() {
     assert!(!TrackItem { artists: "Shamanic".into(), title: "SHAMAN".into(), ..Default::default() }.blocked());
 }
 
+/// Positive catalog identities only. A server-provided composite track ID
+/// identifies its real album directly; do not append another album or invent one.
+pub fn catalog_identity(track:&TrackItem)->Option<(&str,Option<&str>)>{
+    fn numeric(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_digit())&&id.bytes().any(|b|b!=b'0')}
+    if let Some((id,album))=track.track_id.split_once(':'){
+        return (numeric(id)&&numeric(album)).then_some((id,Some(album)));
+    }
+    numeric(&track.track_id).then_some((track.track_id.as_str(),numeric(&track.album_id).then_some(track.album_id.as_str())))
+}
+pub fn catalog_full_id(track:&TrackItem)->Option<String>{let(id,album)=catalog_identity(track)?;Some(album.map_or_else(||id.to_owned(),|a|format!("{id}:{a}")))}
+#[test]
+fn catalog_identity_does_not_double_append_album_or_guess(){
+    let t=TrackItem{track_id:"42:21".into(),album_id:"999".into(),..Default::default()};assert_eq!(catalog_full_id(&t).as_deref(),Some("42:21"));assert_eq!(t.full_id(),"42:21");
+    let t=TrackItem{track_id:"42".into(),album_id:"bad".into(),..t};assert_eq!(catalog_full_id(&t).as_deref(),Some("42"));
+    for id in ["offline-file.wav","42:bad","42:21:99","0"]{assert!(catalog_identity(&TrackItem{track_id:id.into(),..Default::default()}).is_none());}
+}
 impl TrackItem {
     pub fn blocked(&self) -> bool {
         self.artist_refs.iter().any(|a| blocked_artist(&a.name))
@@ -125,8 +141,31 @@ impl TrackItem {
         }
     }
 
+    /// Match the exact track/album identity from a server collection/history item.
+    /// A response with a conflicting explicit album list is not that recording.
+    pub fn from_identity(track:&Track,track_id:&str,album_id:Option<&str>)->Option<Self>{
+        let mut item=Self::from_track(track);
+        // Composite server IDs belong to their actual album, not the first
+        // returned album in a metadata response.
+        let (actual,suffix)=catalog_identity(&item)?;
+        if actual!=track_id||suffix.is_some()&&item.track_id.contains(':')&&album_id.is_some_and(|album|Some(album)!=suffix){return None;}
+        let album_id=album_id.map(str::to_owned).or_else(||item.track_id.contains(':').then(||suffix.map(str::to_owned)).flatten());
+        item.track_id=track_id.to_owned();
+        if let Some(album_id)=album_id.as_deref(){
+            if let Some(albums)=track.albums.as_ref().filter(|a|!a.is_empty()){
+                let album=albums.iter().find(|a|a.id.as_ref().is_some_and(|id|id.as_str()==album_id))?;
+                item.album=album.title.clone().unwrap_or_default();
+                // The track's own cover can belong to a different release.
+                if item.album_id!=album_id{item.cover=cover_url(album.cover_uri.as_deref(),COVER_SIZE);}
+            }
+            item.album_id=album_id.to_owned();
+        }
+        Some(item)
+    }
+
     /// 'id:albumId' (или просто 'id' без альбома) — так API лайков и волны однозначно находит трек.
     pub fn full_id(&self) -> String {
+        if let Some(id)=catalog_full_id(self){return id;}
         if self.album_id.is_empty() {
             self.track_id.clone()
         } else {
@@ -365,6 +404,8 @@ pub mod contexts {
     pub const ALBUM: (&str, &str) = ("album", "desktop_win-album-track-default");
     pub const ARTIST: (&str, &str) = ("artist", "desktop_win-artist-track-default");
     pub const SEARCH: (&str, &str) = ("search", "desktop_win-search-track-default");
+    /// Internal marker: joint-wave room playback is private, not normal history.
+    pub const PRIVATE_ROOM_FROM: &str = "lunavo-private-joint-wave";
     pub const WAVE: (&str, &str) = ("wave", "desktop_win-radio-user-onyourwave-default");
     /// play-audio без контекста
     pub const DEFAULT_FROM: &str = "desktop_win-own_tracks-track-default";
@@ -495,4 +536,12 @@ mod tests {
         ctx.playlist_id = Some("1:2".into());
         assert_eq!(serde_json::to_value(&ctx).unwrap()["playlistId"], "1:2");
     }
+}
+
+#[test]
+fn composite_server_track_preserves_exact_album_for_playlist_resolution(){
+    let track:Track=serde_json::from_str(r#"{"id":"42:21","title":"fixture","albums":[{"id":"99"},{"id":"21"}]}"#).unwrap();
+    assert_eq!(TrackItem::from_identity(&track,"42",Some("21")).unwrap().full_id(),"42:21");
+    assert_eq!(TrackItem::from_identity(&track,"42",None).unwrap().full_id(),"42:21");
+    assert!(TrackItem::from_identity(&track,"42",Some("99")).is_none());
 }

@@ -98,6 +98,14 @@ class ReleasePolicyTest {
         assertEquals(0L, ReleasePolicy.millisUntilCheck(100, 1))
     }
 
+    @Test fun stableUpdateChannelIsRestrictedToExactStablePackage() {
+        assertTrue(ReleasePolicy.updatesEnabled("app.lunavo.android"))
+        assertFalse(ReleasePolicy.updatesEnabled("app.lunavo.android.historypreview"))
+        assertFalse(ReleasePolicy.updatesEnabled("app.lunavo.android.debug"))
+        assertFalse(ReleasePolicy.updatesEnabled(""))
+        assertNull(ReleasePolicy.version("0.5.0-preview"))
+    }
+
     @Test fun requiresExactPackageNewVersionCodeAndSameSignerSet() {
         val installed = ReleasePolicy.PackageIdentity("app.lunavo.android", "0.3.12", 15L, setOf("fixture-signer"))
         val wanted = ReleasePolicy.version("0.3.13")!!

@@ -4,7 +4,7 @@ typedef enum {
   MenuPlay=1, MenuNext, MenuRemoveQueue, MenuRepeat, MenuQueue,
   MenuSound, MenuSave, MenuCancelSave, MenuRemoveSaved, MenuLike,
   MenuPinWave, MenuTrackWave, MenuPlaylists, MenuTrack, MenuAlbum, MenuArtist,
-  MenuBack, MenuNewPlaylist, MenuPlaylistItem, MenuArtistItem, MenuRetryPlaylists, MenuRetryArtists, MenuManagePlaylist, MenuOpenPlaylist, MenuConfirmDeletePlaylist, MenuDeletePlaylist
+  MenuBack, MenuNewPlaylist, MenuPlaylistItem, MenuArtistItem, MenuRetryPlaylists, MenuRetryArtists, MenuManagePlaylist, MenuOpenPlaylist, MenuConfirmDeletePlaylist, MenuDeletePlaylist, MenuRoomPlay, MenuRoomManage, MenuRoomCheck, MenuSimilarTracks, MenuSimilarArtists, MenuDislikeArtist
 } TrackMenuAction;
 typedef enum { RepeatOff, RepeatAll, RepeatOne } TrackRepeatMode;
 static inline TrackRepeatMode trackRepeatMode(int storedMode,int legacyRepeat){
@@ -23,7 +23,7 @@ typedef struct {
   int current, queued, hasPlayback, saving, saved, canSave, accountTrack;
 } TrackMenuContext;
 typedef struct { TrackMenuAction action; int group; } TrackMenuEntry;
-typedef struct { TrackMenuEntry entries[13]; int count; } TrackMenuPlan;
+typedef struct { TrackMenuEntry entries[16]; int count; } TrackMenuPlan;
 static inline TrackMenuPlan trackMenuPlan(TrackMenuContext c){
   TrackMenuPlan plan={0};
 #define MENU_ENTRY(a,g) plan.entries[plan.count++]=(TrackMenuEntry){a,g}
@@ -35,7 +35,7 @@ static inline TrackMenuPlan trackMenuPlan(TrackMenuContext c){
   if(c.saving){MENU_ENTRY(MenuCancelSave,3);}
   else if(c.saved){MENU_ENTRY(MenuRemoveSaved,3);}
   else if(c.canSave){MENU_ENTRY(MenuSave,3);}
-  if(c.accountTrack){MENU_ENTRY(MenuPlaylists,4);MENU_ENTRY(MenuTrack,4);MENU_ENTRY(MenuAlbum,4);MENU_ENTRY(MenuArtist,4);}
+  if(c.accountTrack){MENU_ENTRY(MenuPlaylists,4);MENU_ENTRY(MenuTrack,4);MENU_ENTRY(MenuAlbum,4);MENU_ENTRY(MenuArtist,4);MENU_ENTRY(MenuSimilarTracks,4);MENU_ENTRY(MenuSimilarArtists,4);MENU_ENTRY(MenuDislikeArtist,4);}
 #undef MENU_ENTRY
   return plan;
 }

@@ -26,7 +26,7 @@ class ArtistPage(val artist: Artist, val popular: List<Track>, val albums: List<
 class Best(val track: Track? = null, val album: Album? = null, val artist: Artist? = null)
 
 class SearchResult(val tracks: List<Track>, val albums: List<Album>, val artists: List<Artist>, val best: Best? = null) {
-    val empty: Boolean get() = tracks.isEmpty() && albums.isEmpty() && artists.isEmpty()
+    val empty: Boolean get() = best == null && tracks.isEmpty() && albums.isEmpty() && artists.isEmpty()
 }
 
 private val ALBUM_KINDS = mapOf("single" to "Сингл", "compilation" to "Сборник", "podcast" to "Подкаст", "audiobook" to "Аудиокнига")

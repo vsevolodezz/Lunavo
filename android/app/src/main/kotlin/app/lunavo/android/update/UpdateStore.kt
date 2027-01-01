@@ -32,6 +32,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
     private val signatureFlags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
     private val installed = identity(pm.getPackageInfo(context.packageName, signatureFlags))
     val currentVersion = installed.versionName.orEmpty()
+    val enabled: Boolean = ReleasePolicy.updatesEnabled(context.packageName)
     private val _state = MutableStateFlow(State())
     val state = _state.asStateFlow()
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -45,6 +46,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
     private val verified = File(dir, "Lunavo-update.apk")
 
     fun start() {
+        if (!enabled) return
         if (loop != null) return
         loop = scope.launch {
             while (isActive) {
@@ -56,6 +58,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
 
     /** The same elapsed-time gate is used when returning from sleep and during the process loop. */
     fun check(force: Boolean = false) {
+        if (!enabled) return
         if (checkJob?.isActive == true || downloadJob?.isActive == true) return
         val now = SystemClock.elapsedRealtime()
         if (!force && ReleasePolicy.millisUntilCheck(lastAttempt, now) != 0L) return
@@ -89,6 +92,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
     }
 
     fun download() {
+        if (!enabled) return
         val snapshot = _state.value
         val asset = snapshot.available ?: return
         val expected = asset.sha256 ?: return
@@ -165,6 +169,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
 
     /** No automatic installation or privileged path: Android confirms the user's request. */
     fun install() {
+        if (!enabled) return
         val snapshot = _state.value
         if (!snapshot.ready || !verified.isFile || verified.length() != snapshot.available?.bytes) {
             _state.update { it.copy(ready = false, downloadMessage = "Скачайте обновление заново") }
@@ -189,6 +194,7 @@ internal class UpdateStore(private val context: Context, private val scope: Coro
     }
 
     fun openRelease() {
+        if (!enabled) return
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ReleasePolicy.RELEASES)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Exception) {

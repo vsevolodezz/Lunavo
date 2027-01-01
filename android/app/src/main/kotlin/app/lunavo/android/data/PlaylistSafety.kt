@@ -4,8 +4,10 @@ import app.lunavo.android.api.Playlist
 
 internal const val PLAYLIST_NAME_LIMIT = 100
 
+internal fun playlistNameLength(raw: String): Int = raw.trim().let { it.codePointCount(0, it.length) }
+
 internal fun validPlaylistName(raw: String): String? =
-    raw.trim().takeIf { it.isNotEmpty() && it.length <= PLAYLIST_NAME_LIMIT && it.none(Char::isISOControl) }
+    raw.trim().takeIf { it.isNotEmpty() && playlistNameLength(it) <= PLAYLIST_NAME_LIMIT && it.none(Char::isISOControl) }
 
 internal fun playlistAccountCurrent(owner: String?, signedIn: String?, uid: String, epoch: Long, expectedEpoch: Long): Boolean =
     owner == uid && signedIn == uid && epoch == expectedEpoch

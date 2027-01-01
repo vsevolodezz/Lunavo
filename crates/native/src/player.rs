@@ -688,18 +688,11 @@ impl App {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.), Layout::left_to_right(Align::Center), |ui| {
             ui.heading(RichText::new("Моя волна").strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("История").on_hover_text("Последние 100 треков").clicked() {
-                    self.catalog.pending = None;
-                    self.catalog.error.clear();
-                    self.go(Page::Detail);
-                    self.catalog.detail = Arc::new(Listing {
-                        title: "История прослушивания".into(),
-                        subtitle: "Недавно прослушано".into(),
-                        items: SearchResults { tracks: self.recent.items.clone(), ..Default::default() },
-                        ..Default::default()
-                    });
-                }
+                if ui.button("История").clicked() { self.open_experiment(experiments::Tab::History); }
             });
+        });
+        ui.horizontal_wrapped(|ui|{
+            self.shared_wave_menu(ui);
         });
         if w.loading || !w.station_title.is_empty() || !w.selection.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -707,7 +700,8 @@ impl App {
                     ui.spinner();
                 }
                 if !w.station_title.is_empty() {
-                    ui.label(&w.station_title);
+                    let title=if w.room_id.is_some(){format!("Совместная волна · {}",w.station_title)}else{w.station_title.clone()};
+                    ui.add(Label::new(title).truncate());
                 }
                 if !w.selection.is_empty() && ui.button("Сбросить").clicked() {
                     for (k, v) in &w.selection {
@@ -778,7 +772,7 @@ impl App {
             ui.painter().text(
                 center + vec2(0., r * 1.52),
                 Align2::CENTER_CENTER,
-                "Запустить волну",
+                if w.room_id.is_some(){"Включить Мою волну"}else{"Запустить волну"},
                 FontId::proportional(15.),
                 p.ink,
             );

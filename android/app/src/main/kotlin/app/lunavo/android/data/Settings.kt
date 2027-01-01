@@ -19,9 +19,13 @@ class Pref<T>(
     private val state = MutableStateFlow(prefs.read(key, default))
     val flow: StateFlow<T> = state.asStateFlow()
 
+    /** Epoch changes even when a value is toggled off and back before a listener can observe it. */
+    @Volatile internal var revision: Long = 0
+        private set
     var value: T
         get() = state.value
         set(value) {
+            if (state.value != value) revision++
             state.value = value
             prefs.edit().apply { write(key, value) }.apply()
         }

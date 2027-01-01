@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from bundle import dependencies, minimum_versions, mpv_entry, system_path
+from bundle import dependencies, framework_names, minimum_versions, mpv_entry, system_path
 from source_notices import license_file, parse_pins, remove_checkout
 
 
@@ -44,6 +44,17 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(exc.exception.errno, code)
                 self.assertEqual(remove.call_count, attempts)
                 self.assertEqual(sleep.call_count, attempts - 1)
+
+    def test_framework_symlinks_stay_inside_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); frameworks = root / "Frameworks"; frameworks.mkdir()
+            actual = frameworks / "libmpv.2.5.0.dylib"; actual.write_bytes(b"fixture")
+            alias = frameworks / "libmpv.2.dylib"; alias.symlink_to(actual.name)
+            self.assertEqual(framework_names(frameworks), {actual.name, alias.name})
+            alias.unlink(); outside = root / "external.dylib"; outside.write_bytes(b"not bundled")
+            alias.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                framework_names(frameworks)
 
     def test_bundle_names(self):
         self.assertEqual(mpv_entry({"libmpv.2.5.0.dylib"}), "libmpv.2.5.0.dylib")

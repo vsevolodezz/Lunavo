@@ -25,6 +25,8 @@ data class Track(
     /** 'id:albumId' — так API лайков и волны однозначно находит трек. */
     val fullId: String get() = if (albumId.isEmpty()) id else "$id:$albumId"
 
+    fun isLiked(ids: Set<String>) = fullId in ids || id in ids
+
     /** Сторона — из набора Яндекса: 50, 100, 200, 300, 400, 600, 800, 1000. */
     fun cover(side: Int = 200): String =
         coverUrl(coverUri, side)

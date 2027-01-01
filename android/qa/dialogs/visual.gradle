@@ -1,0 +1,25 @@
+/* Opt-in native-rendered QA, not included in production builds. Use -I qa/dialogs/visual.gradle. */
+allprojects { project ->
+    project.plugins.withId('com.android.application') {
+        def qa = project.rootProject.file('qa/dialogs')
+        project.android.testOptions.unitTests.includeAndroidResources = true
+        project.android.sourceSets.maybeCreate('test').kotlin.srcDir(new File(qa, 'src'))
+        project.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.18.1')
+        project.dependencies.add('testImplementation', project.dependencies.platform('androidx.compose:compose-bom:2026.09.00'))
+        project.dependencies.add('testImplementation', 'androidx.compose.ui:ui-test-junit4')
+        project.dependencies.add('debugImplementation', 'androidx.compose.ui:ui-test-manifest')
+        project.tasks.withType(Test).configureEach {
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+            ['http','https'].each { protocol ->
+                ['proxyHost','proxyPort','nonProxyHosts'].each { key ->
+                    def value = System.getProperty("${protocol}.${key}")
+                    if (value) systemProperty "${protocol}.${key}", value
+                }
+            }
+            if (System.getProperty('lunavo.fixture.deps')) {
+                systemProperty 'robolectric.dependency.dir', System.getProperty('lunavo.fixture.deps')
+            }
+            systemProperty 'lunavo.screens', project.layout.buildDirectory.dir('qa-dialogs').get().asFile.absolutePath
+        }
+    }
+}

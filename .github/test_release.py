@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import zipfile
 
-from release import ASSETS, stage
+from release import ASSETS, stage, verify_version
 
 
 class DraftTests(unittest.TestCase):
@@ -62,3 +62,43 @@ class DraftTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage(self.source, self.out, self.version)
         self.assertFalse(self.out.exists())
+
+
+class VersionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.files = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/native", "crates/ym-api"]\n[workspace.package]\nversion = "1.2.3"\n',
+            "crates/native/Cargo.toml": '[package]\nname = "lunavo"\nversion = "1.2.3"\n',
+            "crates/ym-api/Cargo.toml": '[package]\nname = "ym-api"\nversion.workspace = true\n',
+            "Cargo.lock": '[[package]]\nname = "lunavo"\nversion = "1.2.3"\n[[package]]\nname = "ym-api"\nversion = "1.2.3"\n',
+            "android/app/build.gradle.kts": 'versionName = "1.2.3"\nversionCode = 35\n',
+            "ios/build.py": 'CFBundleShortVersionString="1.2.3",CFBundleVersion="69"\n',
+        }
+        for path, data in self.files.items():
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(data, encoding="utf-8")
+
+    def test_all_platforms_and_local_lock_agree(self):
+        verify_version("1.2.3", "35", self.root)
+
+    def test_workspace_or_lock_mismatch_blocks_release(self):
+        for path in ("Cargo.toml", "Cargo.lock", "crates/ym-api/Cargo.toml"):
+            with self.subTest(path=path):
+                file = self.root / path
+                file.write_text(self.files[path].replace('1.2.3', '1.2.2').replace('version.workspace = true', 'version = "1.2.2"'), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_version("1.2.3", "35", self.root)
+                file.write_text(self.files[path], encoding="utf-8")
+
+    def test_wrong_android_or_ios_version_blocks_release(self):
+        for path in ("android/app/build.gradle.kts", "ios/build.py"):
+            with self.subTest(path=path):
+                file = self.root / path
+                file.write_text(self.files[path].replace('1.2.3', '1.2.2'), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_version("1.2.3", "35", self.root)
+                file.write_text(self.files[path], encoding="utf-8")

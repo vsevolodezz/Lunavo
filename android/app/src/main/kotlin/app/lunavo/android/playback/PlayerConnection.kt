@@ -36,6 +36,7 @@ data class PlayerState(
     val error: String = "",
     val queueIdentity: String = "",
     val attemptIdentity: String = "",
+    val privateWave: Boolean = false,
 )
 
 data class QueueEntry(val track: Track, val identity: String)
@@ -122,9 +123,9 @@ class PlayerConnection(
     }
 
     /** Играть список с трека [index]; недоступные треки в очередь не попадают. */
-    fun play(tracks: List<Track>, index: Int, context: PlayContext, shuffle: Boolean = false) {
-        val player = controller ?: run { if (visible) connect(); return }
-        val from = playableRow(index, tracks.size) { tracks[it].available } ?: return
+    fun play(tracks: List<Track>, index: Int, context: PlayContext, shuffle: Boolean = false): Boolean {
+        val player = controller ?: run { if (visible) connect(); return false }
+        val from = playableRow(index, tracks.size) { tracks[it].available } ?: return false
         val playable = tracks.filter { it.available }
         if (!context.wave) onNonWavePlay()
         player.repeatMode = safeRepeatMode(player.repeatMode, context.wave)
@@ -132,6 +133,7 @@ class PlayerConnection(
         player.setMediaItems(playable.map { it.toMediaItem(context) }, from, 0L)
         player.prepare()
         player.play()
+        return true
     }
 
     /** Перейти к треку очереди под номером [index]. */
@@ -230,6 +232,7 @@ class PlayerConnection(
             shuffle = player.shuffleModeEnabled,
             repeat = player.repeatMode,
             wave = item?.playContext()?.wave ?: false,
+            privateWave = item?.playContext()?.from == PlayContext.PRIVATE_ROOM,
             index = player.currentMediaItemIndex,
             nextIndex = player.nextMediaItemIndex,
             previousIndex = player.previousMediaItemIndex,

@@ -54,6 +54,8 @@ internal class TrackUrlResolver(
     }
 
     private fun key(item: MediaItem): String = item.localConfiguration?.uri?.toString() ?: trackUri(item.mediaId).toString()
+    // A prepared offline/owner route is not evidence of Yandex catalog playback.
+    fun reportable(item: MediaItem) = routes[key(item)]?.let { it.alternate == null && !it.ownerLocal && it.uri.scheme == "https" } == true
     fun alternate(item: MediaItem): SaynexPolicy.Entry? = routes[key(item)]?.alternate
     fun generation(item: MediaItem): Long = routes[key(item)]?.generation ?: -1
     fun local(item: MediaItem): Boolean = routes[key(item)]?.uri?.scheme == "file"

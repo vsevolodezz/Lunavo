@@ -1,33 +1,60 @@
 /* Player's account-scoped metadata actions. Include inside @implementation Player.
  * No playback or authorization policy is changed here. */
-- (void)menuRequest:(NSString *)path method:(NSString *)method body:(NSString *)payload
+- (NSURLSessionDataTask *)menuRequest:(NSString *)path method:(NSString *)method body:(NSString *)payload
            completion:(void (^)(id result, NSInteger responseCode, NSString *error, BOOL revisionError))done {
-  if(!LUNAVO_NETWORK_ENABLED||!token.length||!menuID(uid)){done(nil,0,@"Войдите в аккаунт",0);return;}
+  if(!LUNAVO_NETWORK_ENABLED||!token.length||!menuID(uid)){done(nil,0,@"Войдите в аккаунт",0);return nil;}
   NSInteger generation=authEpoch;
   NSURL *url=[NSURL URLWithString:[@"https://api.music.yandex.net" stringByAppendingString:path]];
-  if(!url){done(nil,0,@"Некорректный запрос",0);return;}
+  if(!url){done(nil,0,@"Некорректный запрос",0);return nil;}
   NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:url];
   req.timeoutInterval=15;req.HTTPMethod=method;
+  BOOL historyGET=[method isEqualToString:@"GET"]&&[path hasPrefix:@"/music-history?"],historyItems=[path isEqualToString:@"/music-history/items"],playReport=[path hasPrefix:@"/plays?clientNow="];
+  BOOL roomRoute=serviceRoomRoute(path),collectionRoute=serviceCollectionRoute(path);
+  BOOL roomRead=[method isEqualToString:@"GET"]&&(roomRoute||collectionRoute);
+  BOOL artistDislikesGET=[method isEqualToString:@"GET"]&&([path hasSuffix:@"/dislikes/artists"]||[path componentsSeparatedByString:@"/likes/artists/page?"].count>1);
+  if(historyGET||artistDislikesGET||roomRead){req.cachePolicy=NSURLRequestReloadIgnoringLocalCacheData;[req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];}
   [req setValue:YM_CLIENT forHTTPHeaderField:@"X-Yandex-Music-Client"];
   [req setValue:@"ru" forHTTPHeaderField:@"Accept-Language"];
   [req setValue:F(@"OAuth %@",token) forHTTPHeaderField:@"Authorization"];
+  if(playReport)listeningScopeAccountRequest(req,uid);
   if(payload){req.HTTPBody=[payload dataUsingEncoding:4];
     [req setValue:[payload hasPrefix:@"{"]?@"application/json":@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];}
-  NSURLSessionDataTask *task=[[NSURLSession sharedSession] dataTaskWithRequest:req
+  // Personal preference mutations must not be replayed via redirects either.
+  BOOL personalMutation=[method isEqualToString:@"POST"]&&([path componentsSeparatedByString:@"/likes/"].count>1||[path componentsSeparatedByString:@"/dislikes/"].count>1);
+  // Account listening history must not be persisted in NSURLCache. A no-cache
+  // request alone bypasses reads but permits storage of the response.
+  BOOL privateRead=historyGET||historyItems||[path isEqualToString:@"/tracks"];
+  // Room membership must be fresh. No cached responses or redirect/replay
+  // of create, join, rename and exit; apply the same guard to collection sync.
+  BOOL roomCreate=[method isEqualToString:@"POST"]&&[path isEqualToString:@"/wave/rooms"];
+  BOOL guarded=playReport||personalMutation||privateRead||roomRoute||collectionRoute||artistDislikesGET;
+  NSURLSession *transport=guarded?listeningReportSession():[NSURLSession sharedSession];
+  NSURLSessionDataTask *task=[transport dataTaskWithRequest:req
      completionHandler:^(NSData *data, NSURLResponse *response, NSError *issue) {
+    if(guarded)[transport finishTasksAndInvalidate];
     NSInteger responseCode=[response isKindOfClass:[NSHTTPURLResponse class]]?[(NSHTTPURLResponse *)response statusCode]:0;
     [[NSOperationQueue mainQueue] addOperationWithBlock:^{
       if(generation!=self->authEpoch||!self->uid){done(nil,0,@"Аккаунт изменился",0);return;}
-      id envelope=json(data),serverError=get(envelope,@"error");
+      id envelope=json(data);if(playReport&&data.length&&!envelope)envelope=[NSJSONSerialization JSONObjectWithData:data options:4 error:0];
+      id serverError=get(envelope,@"error");if([serverError isKindOfClass:[NSNull class]])serverError=nil;
+      if(guarded)serverError=historyExplicitError(envelope);
       NSString *description=F(@"%@ %@ %@ %@",str(serverError),str(get(serverError,@"name")),str(get(serverError,@"code")),str(get(serverError,@"message")));
       BOOL stale=[description.lowercaseString componentsSeparatedByString:@"revision"].count>1;
       NSString *error=nil;
       if(issue||responseCode==0)error=@"Нет связи с Яндексом. Повторите попытку";
       else if(responseCode<200||responseCode>=300||serverError)error=F(@"Запрос не выполнен (HTTP %ld)",(long)responseCode);
-      done(error?nil:get(envelope,@"result"),responseCode,error,stale);
+      if(roomCreate&&error){
+        NSString *name=str(get(serverError,@"name"));
+        error=[name isEqualToString:@"ROOM_LIMIT_EXCEEDED"]?@"Достигнут лимит совместных волн.":@"Яндекс не подтвердил создание волны. Проверьте список волн.";
+      }
+      id result=get(envelope,@"result");
+      if(!error&&(historyGET||historyItems)){result=serviceHistoryEnvelope(envelope,historyItems);if(!result)error=@"Некорректный ответ истории";}
+      if(!error&&playReport&&!envelope&&(responseCode!=204||data.length))error=@"Ответ об отправке не подтверждён";
+      if(!error&&[path isEqualToString:@"/tracks"]&&!result&&arr(envelope))result=envelope;
+      done(error?nil:result,responseCode,error,stale);
     }];
   }];
-  [task resume];
+  [task resume];return task;
 }
 - (void)resetTrackMenuData {
   menuPins=nil;menuDisliked=nil;
@@ -162,6 +189,9 @@
   BOOL desired=[get(action,@"menuDislikeDesired") integerValue];
   if(dislike&&!menuDesiredMutation([self trackDisliked:item],desired)){[self draw];[self drainLikeActions];return;}
   BOOL remove=dislike?!desired:[favoriteIDs containsObject:tid];
+  // The UI may show a currently available edition of an older liked track.
+  // Remove the actual known liked references, never the substituted album.
+  if(remove&&!dislike){NSArray *refs=serviceLikedRefsForTrack(favoriteRefs,tid);fullID=refs.count?[refs componentsJoinedByString:@","]:tid;}
   NSInteger generation=authEpoch,submittedEpoch=[get(action,@"menuDislikeEpoch") integerValue];
   writingLike=1;
   [self menuRequest:F(@"/users/%@/%@/tracks/%@",uid,dislike?@"dislikes":@"likes",remove?@"remove":@"add-multiple")
@@ -169,7 +199,8 @@
     completion:^(id result, NSInteger responseCode, NSString *error, BOOL stale){
     if(generation!=self->authEpoch)return;
     self->writingLike=0;
-    if(!error){
+    if(serviceTrackMutationAccepted(result,error)){
+      [self serviceInvalidateCollection];
       if(dislike||self->menuDisliked){
         NSMutableArray *list=[self->menuDisliked mutableCopy]?:[NSMutableArray new];
         if(dislike||!remove)[list removeObject:tid];
@@ -177,19 +208,29 @@
         self->menuDisliked=list;
       }
       if(!dislike||!remove){
+        BOOL refreshRows=self->likesViewRows!=nil||self->likesOffset>0||self->favoriteRefs.count>=ServiceLikesPageLimit;
         for(NSUInteger i=self->likes.count;i>0;i--)
           if([sid(self->likes[i-1]) isEqualToString:tid])[self->likes removeObjectAtIndex:i-1];
         NSMutableArray *known=[self->favoriteIDs mutableCopy]?:[NSMutableArray new];
         [known removeObject:tid];
-        if(!dislike&&!remove){[self->likes insertObject:item atIndex:0];[known insertObject:tid atIndex:0];}
+        if(!dislike&&!remove){if(!self->likesOffset){[self->likes insertObject:item atIndex:0];if(self->likes.count>ServiceLikesPageLimit)[self->likes removeObjectAtIndex:self->likes.count-1];}[known insertObject:tid atIndex:0];}
         self->favoriteIDs=known;
+        // A mixed list's indices belong to the previous snapshot.
+        self->likesViewRows=nil;if(refreshRows)self->likesLoadNote=nil;
+        NSMutableArray *refs=[self->favoriteRefs mutableCopy]?:[NSMutableArray new];NSArray *removed=serviceLikedRefsForTrack(refs,tid);
+        for(NSUInteger i=0;i<removed.count;i++)[refs removeObject:removed[i]];
+        if(!dislike&&!remove)[refs insertObject:fullID atIndex:0];self->favoriteRefs=refs;
+        if(refreshRows||self->favoriteRefs.count>ServiceLikesPageLimit)[self loadLikes];
       }
       if(dislike){
         [self notify:remove?@"Отметка «Не рекомендовать» снята":@"Трек больше не рекомендуется"];
         if(!remove&&submittedEpoch==self->epoch&&[sid(self->track) isEqualToString:tid])[self next];
       }
       [self draw];
-    }else [self notify:dislike?@"Не удалось изменить отметку «Не рекомендовать»":@"Не удалось изменить отметку «Нравится»"];
+    }else{
+      [self notify:dislike?@"Не удалось подтвердить отметку «Не рекомендовать»":@"Не удалось подтвердить отметку «Нравится»"];
+      [self serviceInvalidateCollection];self->likesIDsFresh=0;[self loadLikes];[self menuLoadDislikes];
+    }
     [self drainLikeActions];
   }];
 }
@@ -298,7 +339,7 @@
 }
 - (void)menuCreatePlaylist:(NSString *)title track:(id)item completion:(void (^)(NSString *error))done {
   NSString *name=[title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-  if(!uid||!name.length||name.length>200||(item&&(!menuTrackID(item)||get(item,@"local")))){done(@"Введите корректное название плейлиста");return;}
+  if(!uid||!dialogValidName(name,100)||(item&&(!menuTrackID(item)||get(item,@"local")))){done(@"Введите корректное название плейлиста");return;}
   NSString *owner=[uid copy];
   [self menuEnqueuePlaylist:^(void (^finish)(void)){
     [self menuRequest:F(@"/users/%@/playlists/create",owner) method:@"POST" body:F(@"title=%@&visibility=public",esc(name))

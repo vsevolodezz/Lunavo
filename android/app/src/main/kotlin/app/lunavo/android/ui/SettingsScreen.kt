@@ -252,33 +252,21 @@ fun SettingsScreen(app: App, contentPadding: PaddingValues) {
         }
     }
     if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("Удалить всё скачанное?") },
-            text = { Text("Файлы треков будут удалены с телефона, очередь скачивания — очищена.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmClear = false
-                    app.downloads.clear()
-                }) { Text("Удалить") }
-            },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Отмена") } },
-        )
+        LunavoDialog("Удалить всё скачанное?", "Удалить", onConfirm = {
+            confirmClear = false
+            app.downloads.clear()
+        }, onDismiss = { confirmClear = false }, destructive = true) {
+            Text("Файлы треков будут удалены с телефона, очередь скачивания — очищена.")
+        }
     }
     if (confirmSignOut) {
-        AlertDialog(
-            onDismissRequest = { confirmSignOut = false },
-            title = { Text("Выйти из аккаунта?") },
-            text = { Text("Токен будет удалён с этого телефона.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmSignOut = false
-                    app.saynex.setEnabled(false)
-                    app.session.signOut()
-                }) { Text("Выйти") }
-            },
-            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Отмена") } },
-        )
+        LunavoDialog("Выйти из аккаунта?", "Выйти", onConfirm = {
+            confirmSignOut = false
+            app.saynex.setEnabled(false)
+            app.session.signOut()
+        }, onDismiss = { confirmSignOut = false }, destructive = true) {
+            Text("Токен будет удалён с этого телефона.")
+        }
     }
 }
 

@@ -408,3 +408,19 @@ async fn enqueue_from_empty_queue() {
     assert!(player.snapshot().position_ms<2000);
     player.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audible_events_skip_failed_load_and_keep_private_context_on_switch(){
+    let Some(player)=start(0,None) else{return;};let mut sub=player.subscribe();
+    player.play_items(vec![track("bad",4)],0,PlayContext::new("track","test"),None);
+    wait_for(&mut sub.events,5,started("bad")).await;
+    assert!(tokio::time::timeout(Duration::from_millis(450),async {loop{if matches!(sub.events.recv().await.unwrap(),PlayerEvent::TrackAudible(_)){break;}}}).await.is_err());
+    let ctx=PlayContext::new("wave",ym_api::items::contexts::PRIVATE_ROOM_FROM);
+    player.play_items(vec![track("sine-4",4)],0,ctx.clone(),Some(FeederId(1)));
+    let audible=wait_for(&mut sub.events,5,|ev|match ev{PlayerEvent::TrackAudible(v)=>Some(v.clone()),_=>None}).await;
+    assert_eq!(audible.context,ctx);assert_eq!(audible.track.track_id,"sine-4");let actual=audible.heard_start.as_ref().expect("real playback start evidence");assert!((0.0..1.0).contains(&actual.position_seconds));assert!((3.5..4.5).contains(&actual.duration_seconds));assert!(actual.timestamp.ends_with('Z'));
+    player.play_items(vec![track("sine-3.5",4)],0,PlayContext::new("playlist","test"),None);
+    let end=wait_for(&mut sub.events,5,|ev|match ev{PlayerEvent::TrackEnded(v) if v.attempt==audible.attempt=>Some(v.clone()),_=>None}).await;
+    assert_eq!(end.context,ctx);assert_eq!(end.track.track_id,"sine-4");assert!(end.played>=1.);assert!((3.5..4.5).contains(&end.duration_seconds));assert!(!end.natural);
+    player.shutdown();
+}

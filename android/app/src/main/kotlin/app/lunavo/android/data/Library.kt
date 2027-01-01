@@ -1,7 +1,9 @@
 package app.lunavo.android.data
 
 import android.util.Log
+import app.lunavo.android.api.matchesOrdinary
 import app.lunavo.android.api.ApiException
+import app.lunavo.android.api.LikedCollection
 import app.lunavo.android.api.Playlist
 import app.lunavo.android.api.Track
 import app.lunavo.android.api.YandexApi
@@ -31,13 +33,16 @@ import kotlinx.serialization.json.Json
 /** Список треков, который заполняется асинхронно. */
 class TrackList {
     val tracks = MutableStateFlow<List<Track>>(emptyList())
+    val missing = MutableStateFlow(0 to 0) // unresolved / explicitly unavailable without a title
     val loading = MutableStateFlow(false)
     val error = MutableStateFlow("")
 }
 
 @Serializable
 private class LibrarySnapshot(
-    val liked: List<Track> = emptyList(),
+    val ordinaryPlaylistsVerified: Boolean = false,
+    val liked: List<Track> = emptyList(), // older snapshots
+    val likedCollection: LikedCollection? = null,
     val playlists: List<Playlist> = emptyList(),
     val playlistTracks: Map<String, List<Track>> = emptyMap(),
 )
@@ -60,7 +65,7 @@ class Library(
     private var playlistsRequest = 0L
     private var likesGate = Mutex()
     private var playlistsGate = Mutex()
-    private var committedLiked = emptyList<Track>()
+    private var committedLiked = LikedCollection()
     private var refreshFailed = false
 
     /** «Мне нравится» — такой же список, как у плейлистов. */
@@ -68,7 +73,7 @@ class Library(
     private val _liked get() = likedList.tracks
     val liked = _liked.asStateFlow()
 
-    /** Идентификаторы без альбома: по ним строки и плеер узнают, стоит ли лайк. */
+    /** Exact membership including album-qualified and unresolved track references. */
     private val _likedIds = MutableStateFlow<Set<String>>(emptySet())
     val likedIds = _likedIds.asStateFlow()
 
@@ -126,28 +131,24 @@ class Library(
             try { _pins.value = api.wavePins() }
             catch (e: IOException) { Log.w(TAG, "закреплённое не загрузилось: ${e.message}") }
         }
+        val epoch = accountEpoch
+        val apiEpoch = api.authEpoch
         job?.cancel()
         job = accountScope.launch {
             likesGate.withLock {
                 _loading.value = true
                 _error.value = ""
                 try {
-                    val ids = api.likedTrackIds(uid)
-                    val byId = LinkedHashMap<String, Track>()
-                    val progressive = _liked.value.isEmpty()
-                    for (chunk in ids.chunked(CHUNK)) {
-                        for (row in api.tracks(chunk)) byId.putIfAbsent(row.id, row)
-                        if (progressive) _liked.value = byId.values.toList()
-                    }
-                    val loaded = byId.values.toList()
-                    _likedIds.value = ids.mapTo(HashSet()) { it.substringBefore(':') }
-                    _liked.value = loaded
-                    committedLiked = loaded
+                    if (!accountCurrent(uid, epoch)) return@withLock
+                    val result = api.likedCollection(uid, apiEpoch)
+                    if (!accountCurrent(uid, epoch)) return@withLock
+                    commitLikes(result)
                     save(uid)
                 } catch (e: IOException) {
+                    if (!accountCurrent(uid, epoch)) return@withLock
                     if (_liked.value.isEmpty()) _error.value = "Не удалось загрузить библиотеку: ${e.message}"
                     offline(e, "«Мне нравится»")
-                } finally { _loading.value = false }
+                } finally { if (accountCurrent(uid, epoch)) _loading.value = false }
             }
         }
     }
@@ -200,9 +201,8 @@ class Library(
             runCatching { json.decodeFromString(LibrarySnapshot.serializer(), readSnapshot(File(dir, "library-$uid.json"))) }.getOrNull()
         } ?: return
         if (session.account?.uid != uid) return
-        committedLiked = snapshot.liked
-        _liked.value = snapshot.liked
-        _likedIds.value = snapshot.liked.mapTo(HashSet()) { it.id }
+        commitLikes(snapshot.likedCollection ?: LikedCollection.fromLegacy(snapshot.liked))
+        if (!snapshot.ordinaryPlaylistsVerified) return // legacy cache lacked collaboration metadata
         _playlists.value = snapshot.playlists
         for ((id, tracks) in snapshot.playlistTracks) playlistTracks.getOrPut(id) { TrackList() }.tracks.value = tracks
     }
@@ -210,9 +210,10 @@ class Library(
     private fun save(uid: String) {
         if (uid != owner || uid != session.account?.uid) return
         val snapshot = LibrarySnapshot(
-            liked = committedLiked,
+            ordinaryPlaylistsVerified = true,
+            likedCollection = committedLiked,
             playlists = _playlists.value,
-            playlistTracks = playlistTracks.mapValues { it.value.tracks.value }.filterValues { it.isNotEmpty() },
+            playlistTracks = playlistTracks.filterKeys { id -> _playlists.value.any { it.id == id } }.mapValues { it.value.tracks.value }.filterValues { it.isNotEmpty() },
         )
         scope.launch(disk) {
             val file = File(dir, "library-$uid.json")
@@ -257,18 +258,26 @@ class Library(
     /** Лайк/снятие лайка. Интерфейс меняется сразу, при ошибке API — откат. */
     fun toggleLike(track: Track) {
         val uid = session.account?.uid ?: return
+        val epoch = accountEpoch
+        val apiEpoch = api.authEpoch
+        fun current() = accountCurrent(uid, epoch) && api.active(apiEpoch)
         accountScope.launch {
             likesGate.withLock {
-                if (owner != uid || session.account?.uid != uid) return@withLock
-                val liked = track.id !in _likedIds.value
-                apply(track, liked)
+                if (!current()) return@withLock
+                val key = committedLiked.keyFor(track)
+                val before = committedLiked
+                val liked = key !in _likedIds.value
+                val updated = before.changed(key, track, liked)
+                showLikes(updated)
                 try {
-                    api.setLiked(uid, track.fullId, liked)
-                    committedLiked = _liked.value
+                    api.setLiked(uid, key, liked, apiEpoch)
+                    if (!current()) return@withLock
+                    commitLikes(updated)
                     save(uid)
                     onFeedback?.invoke(if (liked) "like" else "unlike", track)
                 } catch (e: IOException) {
-                    apply(track, !liked)
+                    if (!current()) return@withLock
+                    showLikes(before)
                     notice.value = "Не удалось ${if (liked) "поставить" else "снять"} лайк: ${e.message}"
                 }
             }
@@ -278,16 +287,21 @@ class Library(
     /** Не даём позднему ответу дизлайка перезаписать более новый лайк. */
     fun dislike(track: Track) {
         val uid = session.account?.uid ?: return
+        val epoch = accountEpoch
+        val apiEpoch = api.authEpoch
+        fun current() = accountCurrent(uid, epoch) && api.active(apiEpoch)
         accountScope.launch {
             likesGate.withLock {
-                if (owner != uid || session.account?.uid != uid) return@withLock
+                if (!current()) return@withLock
                 try {
-                    api.setDisliked(uid, track.fullId)
-                    apply(track, false)
-                    committedLiked = _liked.value
+                    val key = committedLiked.keyFor(track)
+                    api.setDisliked(uid, track.fullId, apiEpoch)
+                    if (!current()) return@withLock
+                    commitLikes(committedLiked.changed(key, track, false))
                     save(uid)
                     onFeedback?.invoke("dislike", track)
                 } catch (e: IOException) {
+                    if (!current()) return@withLock
                     notice.value = "Не удалось отметить «Не рекомендовать»: ${e.message}"
                 }
             }
@@ -358,11 +372,11 @@ class Library(
                         return@withLock
                     }
                     if (!accountCurrent(uid, epoch)) return@withLock
-                    val playlist = created.toPlaylist().let { if (it.uid.isEmpty()) it.copy(uid = uid) else it }
-                    if (!editablePlaylist(uid, playlist)) {
+                    val playlist = created.toPlaylist()
+                    if (!created.matchesOrdinary(uid,created.kind) || !editablePlaylist(uid, playlist)) {
                         // A malformed success response is ambiguous: refresh, don't offer duplicate creation.
                         refreshPlaylists()
-                        playlistResult("Плейлист создан, обновляем список", true, done)
+                        playlistResult("Сервер не подтвердил создание. Проверьте обновлённый список.", true, done)
                         return@withLock
                     }
                     deletedPlaylists.remove(playlist.id)
@@ -459,15 +473,15 @@ class Library(
         }
     }
 
-    private fun apply(track: Track, liked: Boolean) {
-        _likedIds.update { if (liked) it + track.id else it - track.id }
-        _liked.update { list ->
-            when {
-                !liked -> list.filterNot { it.id == track.id }
-                list.any { it.id == track.id } -> list
-                else -> listOf(track) + list
-            }
-        }
+    private fun commitLikes(likes: LikedCollection) {
+        committedLiked = likes
+        showLikes(likes)
+    }
+
+    private fun showLikes(likes: LikedCollection) {
+        _likedIds.value = likes.refs.filter(String::isNotEmpty).toSet()
+        _liked.value = likes.tracks()
+        likedList.missing.value = likes.missingCounts()
     }
 
     private fun clear() {
@@ -477,7 +491,7 @@ class Library(
         accountScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         likesGate = Mutex()
         playlistsGate = Mutex()
-        committedLiked = emptyList()
+        commitLikes(LikedCollection())
         refreshFailed = false
         owner = null
         _playlists.value = emptyList()
@@ -490,8 +504,6 @@ class Library(
         playlistTracks.values.forEach { it.tracks.value = emptyList(); it.loading.value = false; it.error.value = "" }
         playlistTracks.clear()
         loadedPlaylists.clear()
-        _liked.value = emptyList()
-        _likedIds.value = emptySet()
         _pins.value = emptySet()
         _loading.value = false
         _error.value = ""
@@ -500,6 +512,5 @@ class Library(
 
     private companion object {
         const val TAG = "Lunavo"
-        const val CHUNK = 200
     }
 }

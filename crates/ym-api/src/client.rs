@@ -7,6 +7,9 @@
 //! - не больше MAX_CONCURRENT запросов разом (Semaphore); 429 и 500–504 — до RETRIES повторов
 //!   с паузой 0,8 с × 2^n × (1 + 0,25·rand); таймаут запроса — 10 с (у Python 5 с; скачивание текста — 15 с);
 //! - POST с формой — application/x-www-form-urlencoded; списки id — через запятую.
+#[path = "experiments_collection.rs"]
+pub mod experiments_collection;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +25,7 @@ use crate::models::{
     LikesLibrary, OAuthToken, Pin, PinsList, Playlist, RotorSession, Search, Track, TrackLyrics, TrackShort, TracksList,
 };
 use crate::sign;
+
 
 pub const BASE_URL: &str = "https://api.music.yandex.net";
 pub const OAUTH_URL: &str = "https://oauth.yandex.ru";
@@ -99,19 +103,33 @@ impl LyricsFormat {
     }
 }
 
-/// POST /play-audio (форма). Пустые album_id/playlist_id не отправляются (как в Android-клиенте).
-#[derive(Clone, Debug, Default)]
-pub struct PlayAudio {
-    pub track_id: String,
-    /// контекст: PlayContext.from || DEFAULT_FROM
-    pub from: String,
-    pub album_id: String,
-    pub playlist_id: Option<String>,
-    pub play_id: String,
-    pub uid: i64,
-    pub track_length_seconds: i64,
-    pub total_played_seconds: f64,
-    pub end_position_seconds: f64,
+/// POST /plays: отдельное событие настоящего прослушивания; необязательные поля не отправляются.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct PlayReport {
+    pub from:String,
+    pub play_id:String,
+    pub track_id:String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub album_id:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub playlist_id:Option<String>,
+    pub timestamp:String,
+    pub start_timestamp:String,
+    pub total_played_seconds:f64,
+    pub start_position_seconds:f64,
+    pub end_position_seconds:f64,
+    pub track_length_seconds:f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub change_reason:Option<String>,
+    pub context:String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub context_item:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub radio_session_id:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub batch_id:Option<String>,
+    pub from_cache:bool,
 }
 
 /// Тело POST /rotor/session/new
@@ -122,6 +140,10 @@ pub struct RotorSessionNew {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Vec<String>>,
     pub include_tracks_in_response: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incognito: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_wave_model: Option<bool>,
 }
 
 /// event у /rotor/session/{id}/feedback
@@ -137,12 +159,14 @@ pub struct RotorEvent {
     pub track_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_played_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_length_seconds: Option<f64>,
 }
 
 impl RotorEvent {
     /// Событие с текущим временем.
     pub fn now(kind: &str, track_id: Option<String>, total_played_seconds: Option<f64>) -> Self {
-        Self { kind: kind.to_owned(), timestamp: utc_now_iso(), track_id, total_played_seconds }
+        Self { kind: kind.to_owned(), timestamp: utc_now_iso(), track_id, total_played_seconds, track_length_seconds: None }
     }
 }
 
@@ -173,6 +197,7 @@ impl std::fmt::Debug for YmClient {
 
 struct Inner {
     http: reqwest::Client,
+    report_http:reqwest::Client,
     token: Option<String>,
     config: ClientConfig,
     gate: tokio::sync::Semaphore,
@@ -182,6 +207,7 @@ enum Body {
     Empty,
     Form(Vec<(&'static str, String)>),
     Json(Value),
+    ImageMultipart(Vec<u8>, String),
 }
 
 /// Описание запроса; собирается заново на каждый повтор.
@@ -194,6 +220,10 @@ struct Call {
     api: bool,
     client_header: &'static str,
     timeout: Option<Duration>,
+    retry: bool,
+    fresh:bool,
+    account_uid:Option<i64>,
+    no_redirect:bool,
 }
 
 impl Call {
@@ -206,6 +236,10 @@ impl Call {
             api: true,
             client_header: CLIENT_HEADER,
             timeout: None,
+            retry: true,
+            fresh:false,
+            account_uid:None,
+            no_redirect:false,
         }
     }
 
@@ -224,6 +258,10 @@ impl Call {
         self
     }
 
+    fn once(mut self) -> Self { self.retry = false; self }
+    fn fresh(mut self)->Self{self.fresh=true;self}
+    fn account(mut self,uid:i64)->Self{self.account_uid=Some(uid);self.no_redirect=true;self}
+
     fn bare(mut self) -> Self {
         self.api = false;
         self
@@ -233,15 +271,6 @@ impl Call {
 /// bool в форме/запросе — как str(bool) в Python.
 fn py_bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_owned()
-}
-
-/// float в форме — как str(float) в Python: 0.0, 12.5.
-fn py_float(value: f64) -> String {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e16 {
-        format!("{value:.1}")
-    } else {
-        value.to_string()
-    }
 }
 
 /// Результат из конверта: result, а если его нет (или null) — весь объект (_parse в request_base.py).
@@ -292,8 +321,11 @@ impl YmClient {
         let http = if provider_configured() { http } else { http.no_proxy().redirect(reqwest::redirect::Policy::none()) };
         let http = http.build()
             .map_err(|e| ApiError::Network(e.to_string()))?;
+        let report_http=reqwest::Client::builder().user_agent(USER_AGENT).timeout(config.timeout).connect_timeout(config.timeout).gzip(true).redirect(reqwest::redirect::Policy::none());
+        let report_http=if provider_configured(){report_http}else{report_http.no_proxy()};
+        let report_http=report_http.build().map_err(|e|ApiError::Network(e.to_string()))?;
         let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
-        Ok(Self { inner: Arc::new(Inner { http, token, config, gate: tokio::sync::Semaphore::new(MAX_CONCURRENT) }) })
+        Ok(Self { inner: Arc::new(Inner { http, report_http, token, config, gate: tokio::sync::Semaphore::new(MAX_CONCURRENT) }) })
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -310,6 +342,7 @@ impl YmClient {
         Self {
             inner: Arc::new(Inner {
                 http: self.inner.http.clone(),
+                report_http:self.inner.report_http.clone(),
                 token,
                 config: self.inner.config.clone(),
                 gate: tokio::sync::Semaphore::new(MAX_CONCURRENT),
@@ -356,7 +389,14 @@ impl YmClient {
     /// GET /account/status
     pub async fn account_status(&self) -> Result<AccountStatus> {
         self.need_token()?;
-        self.call(self.get("/account/status")).await
+        let body=self.send(&self.get("/account/status")).await?;
+        let envelope:Value=serde_json::from_slice(&body)?;
+        let result=envelope.get("result").unwrap_or(&envelope);
+        let status:AccountStatus=decode(result.clone())?;
+        if logical_report_error(&envelope)||logical_report_error(result)||status.account.as_ref().and_then(|a|a.uid).is_none_or(|uid|uid<=0){
+            return Err(ApiError::Decode("Не удалось подтвердить аккаунт Яндекс Музыки".into()));
+        }
+        Ok(status)
     }
 
     /// GET /users/{uid}/playlists/list
@@ -367,12 +407,16 @@ impl YmClient {
 
     /// GET /users/{uid}/playlists/{kind} (треки внутри, ревизия)
     pub async fn users_playlist(&self, uid: i64, kind: i64) -> Result<Playlist> {
-        let value = self.call_value(self.get(&format!("/users/{uid}/playlists/{kind}"))).await?;
-        // при нескольких kinds API отвечает списком
-        match value {
-            Value::Array(mut items) if !items.is_empty() => decode(items.swap_remove(0)),
-            other => decode(other),
-        }
+        let body=self.send(&self.get(&format!("/users/{uid}/playlists/{kind}")).fresh()).await?;
+        let value=confirmed_playlist_value(&body)?;
+        let value=match value {
+            Value::Array(mut items) if items.len()==1=>items.pop().unwrap(),
+            Value::Array(_)=>return Err(ApiError::Decode("Неоднозначный ответ плейлиста".into())),
+            other=>other,
+        };
+        let playlist:Playlist=decode_playlist(value)?;
+        if !playlist.matches_identity(uid,kind){return Err(ApiError::Decode("Сервер вернул другой плейлист".into()));}
+        Ok(playlist)
     }
 
     /// GET /users/{uid}/likes/tracks → result.library.tracks (новые сверху)
@@ -442,21 +486,29 @@ impl YmClient {
         self.need_token()?;
         let call = self
             .post(&format!("/users/{uid}/playlists/create"))
-            .form(vec![("title", title.to_owned()), ("visibility", visibility.to_owned())]);
-        self.call(call).await
+            .form(vec![("title", title.to_owned()), ("visibility", visibility.to_owned())]).once();
+        let playlist=decode_playlist(confirmed_playlist_value(&self.send(&call).await?)?)?;
+        if playlist.kind.is_none_or(|kind|kind<=0||kind==3)||playlist.owner_uid().is_some_and(|owner|owner!=uid)||playlist.is_collective(){
+            return Err(ApiError::Decode("Сервер не подтвердил обычный плейлист".into()));
+        }
+        Ok(playlist)
     }
 
     /// POST /users/{uid}/playlists/{kind}/delete
     pub async fn users_playlists_delete(&self, uid: i64, kind: i64) -> Result<()> {
         self.need_token()?;
-        self.call_unit(self.post(&format!("/users/{uid}/playlists/{kind}/delete"))).await
+        let value=confirmed_playlist_value(&self.send(&self.post(&format!("/users/{uid}/playlists/{kind}/delete")).once()).await?)?;
+        if value.as_str()!=Some("ok"){return Err(ApiError::Decode("Сервер не подтвердил удаление".into()));}
+        Ok(())
     }
 
     /// POST /users/{uid}/playlists/{kind}/name: value
     pub async fn users_playlists_name(&self, uid: i64, kind: i64, name: &str) -> Result<Playlist> {
         self.need_token()?;
-        let call = self.post(&format!("/users/{uid}/playlists/{kind}/name")).form(vec![("value", name.to_owned())]);
-        self.call(call).await
+        let call = self.post(&format!("/users/{uid}/playlists/{kind}/name")).form(vec![("value", name.to_owned())]).once();
+        let playlist=decode_playlist(confirmed_playlist_value(&self.send(&call).await?)?)?;
+        if !playlist.matches_identity(uid,kind)||playlist.is_collective(){return Err(ApiError::Decode("Сервер вернул другой плейлист".into()));}
+        Ok(playlist)
     }
 
     /// POST /users/{uid}/playlists/{kind}/change: kind, revision, diff=<JSON массива DiffOp>.
@@ -467,8 +519,10 @@ impl YmClient {
             ("kind", kind.to_string()),
             ("revision", revision.to_string()),
             ("diff", crate::diff::to_json(diff)),
-        ]);
-        self.call(call).await
+        ]).once();
+        let playlist=decode_playlist(confirmed_playlist_value(&self.send(&call).await?)?)?;
+        if !playlist.matches_identity(uid,kind)||playlist.is_collective(){return Err(ApiError::Decode("Сервер вернул другой плейлист".into()));}
+        Ok(playlist)
     }
 
     /// Удобная обёртка: вставить один трек в позицию `at`.
@@ -706,31 +760,21 @@ impl YmClient {
         self.send(&call).await
     }
 
-    /// POST /play-audio (форма: track-id, from-cache=False, from, play-id, uid, timestamp, track-length-seconds,
-    /// total-played-seconds, end-position-seconds, album-id?, playlist-id?, client-now). timestamp = client-now = utc_now_iso().
-    pub async fn play_audio(&self, report: &PlayAudio) -> Result<()> {
+    /// Modern listening reports from real playback only (MarshalX f54eaa4 /plays).
+    /// A successful HTTP exchange is not proof of an occurrence in cloud history.
+    /// Never replay an ambiguous write and never fall back to the legacy route.
+    pub async fn plays(&self, uid:i64, report:&PlayReport)->Result<()> {
         self.need_token()?;
-        let now = utc_now_iso();
-        let from = if report.from.is_empty() { crate::items::contexts::DEFAULT_FROM } else { &report.from };
-        let mut form = vec![
-            ("track-id", report.track_id.clone()),
-            ("from-cache", py_bool(false)),
-            ("from", from.to_owned()),
-            ("play-id", report.play_id.clone()),
-            ("uid", report.uid.to_string()),
-            ("timestamp", now.clone()),
-            ("track-length-seconds", report.track_length_seconds.to_string()),
-            ("total-played-seconds", py_float(report.total_played_seconds)),
-            ("end-position-seconds", py_float(report.end_position_seconds)),
-        ];
-        if !report.album_id.is_empty() {
-            form.push(("album-id", report.album_id.clone()));
+        if uid<=0{return Err(ApiError::NoToken);}
+        let payload=json!({"plays":[report]});
+        let body=self.send(&self.post("/plays").account(uid).query(vec![("clientNow",utc_now_iso())]).json(payload).once()).await?;
+        // Upstream permits an empty/204 response. Reject an explicitly reported
+        // logical failure if the server provided a JSON envelope.
+        if !body.is_empty(){
+            let value:Value=serde_json::from_slice(&body)?;
+            if logical_report_error(&value)||value.get("result").is_some_and(logical_report_error){return Err(ApiError::Decode("Сервис отклонил событие прослушивания".into()));}
         }
-        if let Some(playlist) = report.playlist_id.as_ref().filter(|p| !p.is_empty()) {
-            form.push(("playlist-id", playlist.clone()));
-        }
-        form.push(("client-now", now));
-        self.call_unit(self.post("/play-audio").form(form)).await
+        Ok(())
     }
 
     // --- «Моя волна» -------------------------------------------------------------------
@@ -770,7 +814,10 @@ impl YmClient {
     pub async fn rotor_session_feedback(&self, session_id: &str, feedback: &RotorFeedback) -> Result<()> {
         self.need_token()?;
         let body = serde_json::to_value(feedback)?;
-        self.call_unit(self.post(&format!("/rotor/session/{session_id}/feedback")).json(body)).await
+        let response=self.send(&self.post(&format!("/rotor/session/{session_id}/feedback")).json(body).once()).await?;
+        let value:Value=serde_json::from_slice(&response)?;
+        let result=value.get("result").unwrap_or(&value);
+        if result.is_object()&&!logical_report_error(&value)&&!logical_report_error(result){Ok(())}else{Err(ApiError::Decode("Обратная связь волны не подтверждена".into()))}
     }
 
     // --- внутреннее ----------------------------------------------------------------------
@@ -797,7 +844,18 @@ impl YmClient {
 
     async fn track_action(&self, path: &str, full_id: &str) -> Result<()> {
         self.need_token()?;
-        self.call_unit(self.post(path).form(vec![("track-ids", full_id.to_owned())])).await
+        let mut call=self.post(path).form(vec![("track-ids",full_id.to_owned())]).once();
+        call.no_redirect=true;
+        let body=self.send(&call).await?;
+        let envelope:Value=serde_json::from_slice(&body)?;
+        let result=envelope.get("result").unwrap_or(&envelope);
+        let rev=&result["revision"];
+        let valid_revision=rev.as_u64().is_some()||rev.as_str().is_some_and(|s|
+            !s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())&&s.parse::<u64>().is_ok());
+        if !valid_revision||logical_report_error(&envelope)||logical_report_error(result){
+            return Err(ApiError::Decode("Сервер не подтвердил изменение отметки трека".into()));
+        }
+        Ok(())
     }
 
     async fn pin(&self, method: Method, path: &str, body: Value, kind: &str) -> Result<Pin> {
@@ -810,7 +868,8 @@ impl YmClient {
     }
 
     fn build(&self, call: &Call) -> reqwest::RequestBuilder {
-        let mut request = self.inner.http.request(call.method.clone(), &call.url);
+        let http=if call.no_redirect{&self.inner.report_http}else{&self.inner.http};
+        let mut request = http.request(call.method.clone(), &call.url);
         if !call.query.is_empty() {
             request = request.query(&call.query);
         }
@@ -818,10 +877,12 @@ impl YmClient {
             request = request
                 .header("X-Yandex-Music-Client", call.client_header)
                 .header(reqwest::header::ACCEPT_LANGUAGE, &self.inner.config.language);
+            if let Some(uid)=call.account_uid.filter(|uid|*uid>0){request=request.header("X-Yandex-Music-Multi-Auth-User-Id",uid.to_string());}
             if let Some(token) = &self.inner.token {
                 request = request.header(reqwest::header::AUTHORIZATION, format!("OAuth {token}"));
             }
         }
+        if call.fresh {request=request.header(reqwest::header::CACHE_CONTROL,"no-cache, no-store").header(reqwest::header::PRAGMA,"no-cache");}
         if let Some(timeout) = call.timeout {
             request = request.timeout(timeout);
         }
@@ -829,6 +890,7 @@ impl YmClient {
             Body::Empty => request,
             Body::Form(form) => request.form(form),
             Body::Json(body) => request.json(body),
+            Body::ImageMultipart(body, content_type) => request.header(reqwest::header::CONTENT_TYPE,content_type).body(body.clone()),
         }
     }
 
@@ -850,7 +912,7 @@ impl YmClient {
                 return Ok(body);
             }
             let retryable = status == 429 || (500..=504).contains(&status);
-            if !retryable || attempt >= RETRIES {
+            if !call.retry || !retryable || attempt >= RETRIES {
                 return Err(ApiError::from_response(status, &String::from_utf8_lossy(&body)));
             }
             let pause = delay * (1.0 + 0.25 * fastrand::f64());
@@ -885,6 +947,25 @@ impl YmClient {
     async fn call_unit(&self, call: Call) -> Result<()> {
         self.send(&call).await.map(drop)
     }
+}
+
+// Do not accept a logical error carried by HTTP 2xx, or a lenient default
+// Playlist decoded from an empty/unrelated object.
+fn confirmed_playlist_value(body:&[u8])->Result<Value>{
+    let envelope:Value=serde_json::from_slice(body)?;
+    let value=envelope.get("result").unwrap_or(&envelope);
+    if logical_report_error(&envelope)||logical_report_error(value){return Err(ApiError::Decode("Сервер отклонил действие с плейлистом".into()));}
+    Ok(value.clone())
+}
+fn decode_playlist(value:Value)->Result<Playlist>{
+    let playlist:Playlist=decode(value)?;
+    if playlist.kind.is_none()&&playlist.uid.is_none()&&playlist.owner.is_none()&&playlist.revision.is_none()&&playlist.title.is_none()&&playlist.tracks.is_none()&&playlist.track_count.is_none(){
+        return Err(ApiError::Decode("Нет данных плейлиста".into()));
+    }
+    Ok(playlist)
+}
+fn logical_report_error(v:&Value)->bool{
+    v==&Value::Bool(false)||v.get("error").is_some_and(|e|!e.is_null()&&e!=&Value::Bool(false))||v.as_str().is_some_and(|s|s.eq_ignore_ascii_case("error"))||v.get("success")==Some(&Value::Bool(false))
 }
 
 fn short(value: &Value) -> String {
@@ -926,10 +1007,6 @@ mod tests {
     fn python_formatting() {
         assert_eq!(py_bool(true), "True");
         assert_eq!(py_bool(false), "False");
-        assert_eq!(py_float(0.0), "0.0");
-        assert_eq!(py_float(12.5), "12.5");
-        assert_eq!(py_float(123.456), "123.456");
-        assert_eq!(py_float(180.0), "180.0");
     }
 
     #[test]
@@ -951,7 +1028,7 @@ mod tests {
 
     #[test]
     fn rotor_bodies() {
-        let body = RotorSessionNew { seeds: vec!["user:onyourwave".into()], queue: None, include_tracks_in_response: true };
+        let body = RotorSessionNew { seeds: vec!["user:onyourwave".into()], queue: None, include_tracks_in_response: true, ..Default::default() };
         assert_eq!(serde_json::to_value(&body).unwrap(), json!({"seeds": ["user:onyourwave"], "includeTracksInResponse": true}));
         let feedback = RotorFeedback {
             event: RotorEvent {
@@ -959,12 +1036,13 @@ mod tests {
                 timestamp: "2026-10-11T12:00:00.000Z".into(),
                 track_id: Some("1:2".into()),
                 total_played_seconds: Some(30.5),
+                track_length_seconds:Some(120.),
             },
             batch_id: Some("b".into()),
             from: None,
         };
         assert_eq!(serde_json::to_value(&feedback).unwrap(), json!({
-            "event": {"type": "trackFinished", "timestamp": "2026-10-11T12:00:00.000Z", "trackId": "1:2", "totalPlayedSeconds": 30.5},
+            "event": {"type": "trackFinished", "timestamp": "2026-10-11T12:00:00.000Z", "trackId": "1:2", "totalPlayedSeconds": 30.5,"trackLengthSeconds":120.0},
             "batchId": "b"
         }));
     }
@@ -1026,6 +1104,49 @@ mod tests {
     fn local_client(base: &str, token: Option<&str>) -> YmClient {
         let config = ClientConfig { base_url: base.to_owned(), oauth_url: base.to_owned(), ..ClientConfig::default() };
         YmClient::with_config(token.map(str::to_owned), config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn modern_plays_json_dispatch_time_and_one_attempt_confirmation(){
+        let report=PlayReport{track_id:"42".into(),album_id:Some("21".into()),from:"lunavo-desktop".into(),play_id:"fixture-play".into(),timestamp:"2026-01-02T03:04:05.000Z".into(),start_timestamp:"2026-01-02T03:03:34.000Z".into(),track_length_seconds:120.,total_played_seconds:31.,start_position_seconds:59.,end_position_seconds:90.,playlist_id:Some("12:15".into()),context:"playlist".into(),context_item:Some("12:15".into()),change_reason:Some("in_progress".into()),..Default::default()};
+        let (base,server)=serve_once(204,"").await;local_client(&base,Some("synthetic")).plays(12,&report).await.unwrap();
+        let request=server.await.unwrap();let first=request.lines().next().unwrap();let target=first.split_whitespace().nth(1).unwrap();let url=reqwest::Url::parse(&format!("http://local{target}")).unwrap();assert_eq!(url.path(),"/plays");assert!(first.starts_with("POST "));assert!(request.to_ascii_lowercase().contains("authorization: oauth synthetic"));assert!(request.to_ascii_lowercase().contains("x-yandex-music-multi-auth-user-id: 12"));
+        let now=url.query_pairs().find(|(k,_)|k=="clientNow").unwrap().1.into_owned();assert_ne!(now,report.timestamp);assert!(now.ends_with('Z'));assert!(chrono::DateTime::parse_from_rfc3339(&now).is_ok());
+        let body:Value=serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();assert_eq!(body,json!({"plays":[{"from":"lunavo-desktop","playId":"fixture-play","trackId":"42","albumId":"21","playlistId":"12:15","timestamp":"2026-01-02T03:04:05.000Z","startTimestamp":"2026-01-02T03:03:34.000Z","totalPlayedSeconds":31.0,"startPositionSeconds":59.0,"endPositionSeconds":90.0,"trackLengthSeconds":120.0,"changeReason":"in_progress","context":"playlist","contextItem":"12:15","fromCache":false}]}));
+        let (base,server)=serve_once(200,r#"{"result":{}}"#).await;local_client(&base,Some("synthetic")).plays(12,&report).await.unwrap();server.await.unwrap();
+        for response in [r#"{"error":{"code":"BAD"}}"#,r#"{"result":{"error":{"code":"BAD"}}}"#,r#"{"result":"error"}"#,r#"{"result":false}"#,"not-json"]{let (base,server)=serve_once(200,response).await;assert!(local_client(&base,Some("synthetic")).plays(12,&report).await.is_err());server.await.unwrap();}
+        let(base,server)=serve_once(503,r#"{"error":"temporary"}"#).await;let result=tokio::time::timeout(Duration::from_millis(650),local_client(&base,Some("synthetic")).plays(12,&report)).await.expect("POST must not retry");assert!(result.is_err());server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn modern_report_rejects_redirect_without_forwarding_uid_or_oauth() {
+        use tokio::{net::TcpListener, io::{AsyncReadExt,AsyncWriteExt}};
+        let redirect=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let receiver=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",redirect.local_addr().unwrap());
+        let target=format!("http://{}/not-authorized",receiver.local_addr().unwrap());
+        let initial=tokio::spawn(async move{
+            let(mut socket,_)=redirect.accept().await.unwrap();
+            let mut data=vec![0;8192];let mut len=0;
+            while !data[..len].windows(4).any(|x|x==b"\r\n\r\n"){
+                let n=socket.read(&mut data[len..]).await.unwrap();assert!(n>0);len+=n;
+            }
+            let request=String::from_utf8_lossy(&data[..len]).to_ascii_lowercase();
+            assert!(request.contains("authorization: oauth synthetic"));
+            assert!(request.contains("x-yandex-music-multi-auth-user-id: 12"));
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let result=local_client(&base,Some("synthetic")).plays(12,&PlayReport::default()).await;
+        assert!(result.is_err(),"3xx must not be accepted as a report");
+        initial.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(150),receiver.accept()).await.is_err(),"never forward UID or OAuth to redirect target");
+    }
+    #[tokio::test]
+    async fn rotor_feedback_requires_documented_success_object_no_replay(){
+        let feedback=RotorFeedback{event:RotorEvent::now("trackStarted",Some("12:34".into()),None),batch_id:Some("fixture-batch".into()),from:None};
+        for (body,accepted) in [(r#"{"result":{}}"#,true),(r#"{"result":{"error":"bad"}}"#,false),(r#"{"result":{},"error":"bad"}"#,false),(r#"{"result":"ok"}"#,false)]{
+            let(base,server)=serve_once(200,body).await;assert_eq!(local_client(&base,Some("synthetic")).rotor_session_feedback("fixture-session",&feedback).await.is_ok(),accepted);assert!(server.await.unwrap().starts_with("POST /rotor/session/fixture-session/feedback "));
+        }
+        let(base,server)=serve_once(503,r#"{"error":"busy"}"#).await;assert!(tokio::time::timeout(Duration::from_millis(650),local_client(&base,Some("synthetic")).rotor_session_feedback("fixture-session",&feedback)).await.expect("no repeat").is_err());server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1096,6 +1217,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_login_requires_identified_account_before_saving_session(){
+        for (body,ok) in [(r#"{"result":{"account":{"uid":7}}}"#,true),(r#"{"result":{}}"#,false),(r#"{"result":{"account":{"uid":0}}}"#,false),(r#"{"error":{"name":"denied"},"result":{"account":{"uid":7}}}"#,false)]{
+            let (base,server)=serve_once(200,body).await;
+            assert_eq!(local_client(&base,Some("fixture")).account_status().await.is_ok(),ok);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn track_preferences_require_a_server_revision_and_never_repeat() {
+        for (body, accepted) in [
+            (r#"{"result":{"revision":9}}"#,true), (r#"{"result":{"revision":"11"}}"#,true),
+            (r#"{"result":{"revision":5},"error":{"name":"denied"}}"#,false),
+            (r#"{"result":{}}"#,false), (r#"{"result":{"revision":false}}"#,false),
+            (r#"{"result":{"revision":0}}"#,true), (r#"{"result":"ok"}"#,false), ("not-json",false),
+        ] {
+            let (base,server)=serve_once(200,body).await;
+            let response=local_client(&base,Some("fixture")).users_likes_tracks_add(7,"1:2").await;
+            assert_eq!(response.is_ok(),accepted,"{body}");server.await.unwrap();
+        }
+        let (base,server)=serve_once(503,"{}").await;
+        assert!(tokio::time::timeout(Duration::from_millis(650),
+            local_client(&base,Some("fixture")).users_dislikes_tracks_remove(7,"1:2"))
+            .await.expect("mutation retried").is_err());server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn unpin_wave_json() {
         let (base, server) = serve_once(200, r#"{"result":"ok"}"#).await;
         local_client(&base, Some("t")).unpin_wave("track:1").await.unwrap();
@@ -1113,3 +1261,6 @@ mod tests {
         assert!(loopback_fixture("http://[::1]:8000/mock"));
     }
 }
+
+#[path = "experiments_wave.rs"]
+pub mod experiments_wave;

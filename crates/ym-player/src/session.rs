@@ -81,6 +81,8 @@ pub fn parse(text: &str) -> Option<SessionData> {
 }
 
 pub fn save(path: &Path, data: &SessionData) -> std::io::Result<()> {
+    // Keep the previous non-private checkpoint; never persist room tracks.
+    if data.context.from==ym_api::items::contexts::PRIVATE_ROOM_FROM{return Ok(());}
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {

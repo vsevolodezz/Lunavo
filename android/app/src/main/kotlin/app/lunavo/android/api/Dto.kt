@@ -114,6 +114,8 @@ class PlaylistDto(
     val cover: PlaylistCoverDto = PlaylistCoverDto(),
     val ogImage: String = "",
     val owner: OwnerDto = OwnerDto(),
+    val collective: JsonElement? = null,
+    val coauthors: JsonElement? = null,
     val tracks: List<PlaylistItemDto> = emptyList(),
 )
 

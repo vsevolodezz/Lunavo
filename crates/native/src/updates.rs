@@ -374,43 +374,46 @@ impl Updates {
         }
         if self.offer.is_some() && ui.button("Показать обновление").clicked() { self.dismissed = None; }
     }
-    pub(super) fn install(&mut self, ctx: &Context) -> bool {
+    pub(super) fn visible(&self)->bool { self.offer.as_ref().is_some_and(|o| self.dismissed != Some(o.version)) }
+    pub(super) fn install(&mut self, ctx: &Context,p: Palette) -> bool {
         let Some(offer) = self.offer.clone() else { return false; };
         if self.dismissed == Some(offer.version) { return false; }
         let mut quit = false;
         let mut start = false;
-        Window::new("Обновление Lunavo").collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(format!("Доступна новая версия {}", version_text(offer.version)));
-            if !self.notice.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.notice); }
-            ui.hyperlink_to("Открыть выпуск на GitHub", offer.release_url());
-            if let Some(ready) = self.ready.as_ref().filter(|r| r.offer == offer) {
-                ui.label("Файл загружен, контрольная сумма проверена.");
-                let label = if offer.platform == Platform::Windows { "Открыть установщик и закрыть Lunavo" } else { "Открыть DMG" };
-                if ui.button(label).clicked() {
-                    let verified = verify_file(&ready.path, &offer).is_ok();
-                    let opened = verified && match offer.platform {
-                        Platform::Windows if cfg!(windows) => std::process::Command::new(&ready.path).spawn().is_ok(),
-                        Platform::MacArm | Platform::MacIntel if cfg!(target_os = "macos") =>
-                            std::process::Command::new("/usr/bin/open").arg(&ready.path).spawn().is_ok(),
-                        _ => false,
-                    };
-                    if opened {
-                        quit = offer.platform == Platform::Windows;
-                        self.dismissed = Some(offer.version);
-                    } else {
-                        self.notice = "Не удалось проверить или открыть файл обновления.".into();
-                        self.ready = None;
-                    }
-                }
-            } else if self.download_rx.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Загрузка и проверка…"); });
-            } else if offer.downloadable() {
-                if ui.button("Скачать обновление").clicked() { start = true; }
-            } else {
-                ui.weak("У выпуска нет проверяемой контрольной суммы или размера. Обновитесь через страницу GitHub.");
-            }
-            if ui.button("Позже").clicked() { self.dismissed = Some(offer.version); }
+        use crate::playlists::{dialog_surface,dialog_button,heading,modal_body,modal_layout};
+        let screen=ctx.screen_rect();
+        let ready=self.ready.as_ref().filter(|r|r.offer==offer);
+        let modal=dialog_surface(Id::new("lunavo-update"),p,screen).show(ctx,|ui|{
+            modal_layout(ui,screen);
+            modal_body(ui,screen,2,|ui|{
+                heading(ui,p,"Обновление Lunavo",format!("Доступна новая версия {}",version_text(offer.version)));
+                if !self.notice.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&self.notice);}
+                ui.hyperlink_to("Открыть выпуск на GitHub",offer.release_url());
+                if ready.is_some(){ui.weak(if offer.platform==Platform::Windows{"Файл проверен. При открытии установщика Lunavo закроется."}else{"Файл загружен, контрольная сумма проверена."});}
+                else if self.download_rx.is_some(){ui.horizontal_wrapped(|ui|{ui.spinner();ui.weak("Загрузка и проверка…");});}
+                else if !offer.downloadable(){ui.weak("У выпуска нет проверяемой контрольной суммы или размера. Обновитесь через страницу GitHub.");}
+            });
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui|{
+                if dialog_button(ui,p,"Позже",false,false,true).clicked(){return 1;}
+                if ready.is_some(){
+                    let label=if offer.platform==Platform::Windows{"Открыть установщик"}else{"Открыть DMG"};
+                    if dialog_button(ui,p,label,true,false,true).clicked(){return 2;}
+                }else if offer.downloadable()&&dialog_button(ui,p,"Скачать обновление",true,false,self.download_rx.is_none()).clicked(){return 3;}
+                0
+            }).inner
         });
+        if modal.should_close()||modal.inner==1 {self.dismissed=Some(offer.version);}
+        else if modal.inner==3{start=true;}
+        else if modal.inner==2 && let Some(ready)=ready{
+            let opened=verify_file(&ready.path,&offer).is_ok() && match offer.platform{
+                Platform::Windows if cfg!(windows)=>std::process::Command::new(&ready.path).spawn().is_ok(),
+                Platform::MacArm|Platform::MacIntel if cfg!(target_os="macos")=>std::process::Command::new("/usr/bin/open").arg(&ready.path).spawn().is_ok(),
+                _=>false,
+            };
+            if opened{quit=offer.platform==Platform::Windows;self.dismissed=Some(offer.version);}
+            else{self.notice="Не удалось проверить или открыть файл обновления.".into();self.ready=None;}
+        }
         if start { self.start_download(ctx, offer); }
         quit
     }

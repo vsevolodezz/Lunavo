@@ -109,13 +109,24 @@ def mpv_entry(names):
     return variants[0]
 
 
+def framework_names(frameworks):
+    """Reject non-contained dylib aliases, cycles and missing targets."""
+    root = frameworks.resolve(strict=True)
+    files = list(frameworks.glob("*.dylib"))
+    for path in files:
+        resolved = path.resolve(strict=True)
+        if resolved.parent != root or not resolved.is_file() or resolved.suffix != ".dylib":
+            raise ValueError(f"Framework alias escapes the bundle: {path.name}")
+    return {path.name for path in files}
+
+
 def verify_app(app, arch, exe_hash):
     binary = app / "Contents/MacOS/Lunavo"
     if digest(binary) != exe_hash:
         raise ValueError("DMG executable differs from signed app executable")
     architecture(binary, arch)
     frameworks = app / "Contents/Frameworks"
-    names = {path.name for path in frameworks.glob("*.dylib")}
+    names = framework_names(frameworks)
     if not names or not (frameworks / "libmpv.2.dylib").is_file():
         raise ValueError("Bundled libmpv missing")
     validate_loads(binary, set())
@@ -194,6 +205,9 @@ def main():
         (disk / "Applications").symlink_to("/Applications")
         (disk / "README.txt").write_text(
             "Lunavo для macOS\n\nПеретащите Lunavo.app в Applications.\n"
+            "Если Lunavo уже установлен и вы хотите сохранить эту версию, не заменяйте её. "
+            "Копия в другой папке всё равно использует тот же профиль; для отдельного профиля "
+            "используйте другого пользователя macOS.\n"
             f"Архитектура: {args.arch}; минимум macOS {MIN_OS}.\n"
             "Приложение подписано ad-hoc, без Developer ID и нотарификации; "
             "Gatekeeper может запросить ручное разрешение открытия.\n"
@@ -205,22 +219,29 @@ def main():
         dmg = out / name
         if dmg.exists():
             raise FileExistsError(dmg)
-        run("hdiutil", "create", "-volname", "Lunavo", "-srcfolder", disk,
-            "-format", "UDZO", dmg)
-        run("hdiutil", "verify", dmg)
-        mount = stage / "mount"
-        mount.mkdir()
-        run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
-        try:
-            verify_app(mount / "Lunavo.app", args.arch, exe_hash)
-            if os.readlink(mount / "Applications") != "/Applications":
-                raise ValueError("Missing drag-to-Applications shortcut")
-            # Real runtime loading/initialization and local-only filters, no media.
-            run("python3", HERE / "smoke.py", mount / "Lunavo.app")
-        finally:
-            run("hdiutil", "detach", mount)
-        (out / (name + ".sha256")).write_text(f"{digest(dmg)}  {name}\n")
-        print(f"Verified {args.arch}: {digest(dmg)}  {dmg}")
+        # Keep a not-yet-verified DMG out of the final output path. A failure
+        # should never leave a DMG that a later packaging step mistakes as ready.
+        with tempfile.TemporaryDirectory(prefix="lunavo-unverified-", dir=out) as temp_output:
+            candidate = Path(temp_output) / name
+            run("hdiutil", "create", "-volname", "Lunavo", "-srcfolder", disk,
+                "-format", "UDZO", candidate)
+            run("hdiutil", "verify", candidate, timeout=300)
+            mount = stage / "mount"
+            mount.mkdir()
+            run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, candidate, timeout=90)
+            try:
+                verify_app(mount / "Lunavo.app", args.arch, exe_hash)
+                if os.readlink(mount / "Applications") != "/Applications":
+                    raise ValueError("Missing drag-to-Applications shortcut")
+                # Allow smoke.py its full 30s engine and 600s cargo timeouts plus overhead.
+                run("python3", HERE / "smoke.py", mount / "Lunavo.app", timeout=720)
+            finally:
+                run("hdiutil", "detach", mount, timeout=90)
+            checksum = digest(candidate)
+            # Same-filesystem, atomic and refuses to overwrite a concurrent build.
+            os.link(candidate, dmg)
+        (out / (name + ".sha256")).write_text(f"{checksum}  {name}\n")
+        print(f"Verified {args.arch}: {checksum}  {dmg}")
 
 
 if __name__ == "__main__":

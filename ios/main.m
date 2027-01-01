@@ -14,6 +14,7 @@
 #import "S3Policy.h"
 #import "TrackMenu.h"
 #import "WaveHistory.h"
+#import "ListeningClock.h"
 #define F(...) [NSString stringWithFormat:__VA_ARGS__]
 #define R(a, b, c, d) ((CGRect){{a, b}, {c, d}})
 #define DEF [NSUserDefaults standardUserDefaults]
@@ -471,6 +472,8 @@ static UIImage *editorialControlImage(NSString *name,double height){
     [UIImageSymbolConfiguration configurationWithPointSize:height>=56?24:19 weight:4]];
 }
 
+static UIColor *visualColor(int color,double alpha);
+#import "DialogUI.h"
 #import "TrackMenuUI.h"
 @interface LunavoWaveHalo : UIView
 @end
@@ -540,17 +543,19 @@ static UIImage *editorialControlImage(NSString *name,double height){
   [path closePath];[rgb(LunavoAccent) setFill];[path fill];
 }
 @end
-enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recordings, PlaylistSongs };
+enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Collection, Recordings, PlaylistSongs, Services };
+enum { ServiceRooms=1, ServiceRoom, ServiceHistory=4, ServiceArtists, ServiceAlbums, ServiceRecommendations, ServiceSimilarTracks, ServiceSimilarArtists, ServiceDislikedArtists };
+enum { RoomCreate=1,RoomEnter,RoomExit,RoomRename,RoomPlay };
 
 @interface Player
-    : UIViewController <UITextFieldDelegate,UIGestureRecognizerDelegate> {
+    : UIViewController <UITextFieldDelegate,UIGestureRecognizerDelegate,UIDocumentPickerDelegate> {
   NSUInteger queueOffset, recordingOffset, playlistOffset;
   NSInteger page, previous, index, epoch, request, activeLine;
   PlayerReturnScroll playerReturnScroll;
   double width, height, top, bottom, legacyVolumeGain;
   BOOL volumeNoticePresented;
   NSInteger remoteSecond;double remoteRate;
-  NSArray *recent, *recordings;
+  NSArray *recordings;
   NSString *localPlaybackPath;
   NSString *updateVersion;
   NSURLSessionDataTask *updateTask;
@@ -564,13 +569,13 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   __weak NSArray *lyricInlineLines,*lyricInlineTimes;
   NSData *wordPaintSpans;
   NSInteger wordPaintLine,lastPaintCurrent,lastPaintCompleted;
-  NSMutableArray *likes, *likeActions;
+  NSMutableArray *likes, *likeActions;NSArray *likesViewRows;NSUInteger likesOffset;NSString *likesLoadNote;BOOL likesIDsFresh;
   NSArray *menuPins,*menuDisliked;
   BOOL menuPinsFresh,menuPinsLoading,menuPinWriting,menuDislikesLoading,menuPlaylistBusy;
   NSMutableArray *menuPlaylistJobs,*menuDeletedPlaylistKinds;
   NSInteger menuPinRevision;
   BOOL readingLikes, writingLike;
-  NSArray *favoriteIDs;
+  NSArray *favoriteIDs,*favoriteRefs;
   NSDictionary *track;
   UIImage *cover, *logo, *backdropCover,*highResCover;
   NSString *highResPath;NSInteger coverGeneration;double highResRetryAt;
@@ -644,9 +649,16 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   NSInteger filterGroup;
   double rowsTop,soundSettingsTop;
   LunavoRibbon *ribbon;
-  NSURLSessionDataTask *waveRequest;
+  NSURLSessionDataTask *waveRequest;BOOL wavePreparing;
   NSArray *waveSeeds;
-  WaveHistory waveHistory;
+  WaveHistory waveHistory,roomWaveHistory,waveActualHeard;
+  NSArray *waveCloudIDs;double waveCloudAt;
+  ListeningClock listeningClock;NSDictionary *listeningIdentity;AVPlayer *listeningPlayer;double listeningDuration;
+  NSInteger listeningAccount,listeningEpoch,listeningPlaybackOwner,listeningSeekGeneration,listeningSendGeneration;BOOL listeningSeeking,listeningSending;
+  NSMutableArray *listeningJobs;NSMutableSet *listeningRadioStarted;NSInteger historyReportPending,historyReportState,historyReportCode;NSDictionary *historyObserved;NSString *historyReportedTrack,*historyReportedPlay;NSInteger historyBaseline,historyProof,listeningEpisodeBaseline;NSUInteger historyAckRevision;double historyAckPlayed,historyAckDuration;BOOL historyReplacementHeard;ListeningSource listeningSourceKind;
+#ifdef LUNAVO_CI_OFFLINE
+  BOOL previewSetup;NSArray *previewRoomResponse;NSDictionary *previewRoomDetails;
+#endif
   NSInteger renderedPage, waveAdvance;
   BOOL renderedQueuePanel;
   double searchParentOffset;
@@ -688,6 +700,17 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   UISlider *eqSliders[10];
   BOOL eqRedrawPending;
 
+  NSInteger serviceSection,serviceOrigin,serviceGeneration,servicePage;
+  NSInteger roomPickerRequest;BOOL roomPickerLoading;
+  BOOL serviceBusy,detailArtist,privateRoomTrack;
+  HistoryRefreshClock historyRefresh;NSURLSessionDataTask *historyRequestTask;
+  NSArray *serviceRows;
+  id serviceRoom,servicePlaylist,detailEntity,serviceCoverPlaylist,serviceSubject;
+  BOOL artistDislikeBusy,serviceOriginQueuePanel;NSArray *artistDislikeModels;
+
+  NSString *serviceNext,*serviceError,*servicePlayingRoom,*serviceCreatedInviteID;
+  UIDocumentPickerViewController *serviceCoverPicker;UIImage *servicePlaylistCover;NSURLSessionDataTask *serviceCoverArtTask;
+  NSInteger serviceCoverAccount,serviceCoverSelection;BOOL serviceCoverBusy;
   NSInteger searchMode;
   NSArray *searchParent;
   NSString *detailName,*detailFocusID;
@@ -700,11 +723,50 @@ enum { Home, Search, Likes, Queue, Prefs, Now, Lyrics, Recent, Collection, Recor
   double resumeSeconds;
 }
 - (void)draw;
+- (NSString *)serviceTitle;
+- (void)resetMusicServices;
+- (void)refreshCloudHistory;
+- (void)pauseCloudHistory;
+- (double)serviceEntry:(double)y width:(double)w section:(NSInteger)section title:(NSString *)title;
+- (double)drawMusicServices:(double)w;
+- (void)serviceOpen:(UIButton *)b;
+- (void)serviceLoad:(BOOL)append;
+- (void)serviceFavoriteEntity;
+- (void)openSimilarCatalog:(id)item artist:(BOOL)artist;
+- (void)serviceArtistDislike:(id)artist;
+- (void)similarDetailArtists;
+- (void)dislikeDetailArtist;
+- (BOOL)serviceOwnPlaylist:(id)list;
+- (void)serviceRefreshPlaylistCover;
+- (void)serviceChooseCover;
+- (void)serviceClearCover;
+- (void)serviceOpenSection:(NSInteger)section;
+- (void)resetListening;
+#ifdef LUNAVO_HISTORY_DIAGNOSTICS
+- (NSString *)historyReportSummary;
+#endif
+- (void)historyReadbackFailed:(NSUInteger)requested;
+- (void)rememberCloudHistory:(NSArray *)entries revision:(NSUInteger)requested;
+- (void)finishListening:(ListeningEnd)end;
+- (void)observeListening:(BOOL)finishing;
+- (void)flushListening;
+- (void)seekListening:(CMTime)target exact:(BOOL)exact;
+#ifdef LUNAVO_CI_OFFLINE
+- (void)previewRoomProof:(NSString *)scene root:(UIView *)view labels:(NSArray *)labels;
+- (void)previewLibraryAudit;
+#endif
+- (void)removeRetiredHistoryForAccount:(NSString *)account;
+- (void)serviceStartSeeds:(NSArray *)seeds room:(NSString *)room;
 - (TrackRepeatMode)playbackRepeatMode;
 - (void)start:(NSInteger)i;
 - (void)tick;
 - (BOOL)liked;
 - (void)drainLikeActions;
+- (void)serviceInvalidateCollection;
+- (void)loadLikesLegacy;
+- (double)drawLikesPager:(double)y width:(double)w;
+- (void)pageLikes:(UIButton *)b;
+- (void)loadLikes;
 - (void)loadTrackMenuData;
 - (void)resetTrackMenuData;
 - (NSArray *)trackWavePins;
@@ -725,6 +787,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
                                    {4, 3, 1, -1, -2, 0, 2, 3, 4, 3},
                                    {5, 4, 2, 0, -2, -1, 1, 2, 4, 5}};
 #import "TrackActionsModel.h"
+#import "MusicServicesModel.h"
+#import "ListeningModel.h"
 @implementation Player
 - (void)viewDidLoad {
   [super viewDidLoad];
@@ -794,11 +858,11 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSArray *args=NSProcessInfo.processInfo.arguments;
   if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
       [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]||
-      [args containsObject:@"-LunavoPreviewProfile"]){
+      [args containsObject:@"-LunavoPreviewProfile"]||[args containsObject:@"-LunavoPreviewRooms"]||[args containsObject:@"-LunavoPreviewRoomDetail"]){
     NSURL *file=[NSBundle.mainBundle URLForResource:@"LunavoPreviewSilence" withExtension:@"wav"];
     NSCAssert(file,@"Missing Simulator-only silent fixture");
     track=@{@"id":@"preview-01",@"title":@"После дождя",@"artists":@[@{@"name":@"Северный свет"}],@"durationMs":@228000};
-    uid=@"synthetic";queue=@[track];index=0;message=@"";localPlaybackPath=file.path;replaced=1;
+    uid=([args containsObject:@"-LunavoPreviewRooms"]||[args containsObject:@"-LunavoPreviewRoomDetail"])?@"4242":@"synthetic";queue=@[track];index=0;message=@"";localPlaybackPath=file.path;replaced=1;
     UIImage *fixture=[UIImage imageNamed:@"PreviewCover.png"]?:logo;
     highResCover=fixture;[self updateCoverImage:fixture];
     player=[AVPlayer playerWithURL:file];player.muted=YES;
@@ -814,7 +878,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     return;
   }
 #endif
-  [self restoreRecent];
+  [self removeRetiredHistoryForAccount:nil];
   updateLastCheck=[DEF stringForKey:@"update.iOS.lastCheck"].integerValue;
   NSString *known=[DEF stringForKey:@"update.iOS.version"],*installed=str([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
   IOSReleaseVersion cached;updateVersionValid=iosReleaseVersionString(installed.UTF8String,&installedUpdateVersion);
@@ -831,7 +895,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSArray *args=NSProcessInfo.processInfo.arguments;
   if([args containsObject:@"-LunavoPreviewNow"]||[args containsObject:@"-LunavoPreviewLyrics"]||
       [args containsObject:@"-LunavoPreviewLyricsEarly"]||[args containsObject:@"-LunavoPreviewLyricsPlain"]||
-      [args containsObject:@"-LunavoPreviewProfile"]){
+      [args containsObject:@"-LunavoPreviewProfile"]||[args containsObject:@"-LunavoPreviewRooms"]||[args containsObject:@"-LunavoPreviewRoomDetail"]){
+    if(previewSetup)return;previewSetup=1;
     [self open];
     // This offline-only path exercises the same production draw and panel
     // transitions, without inspecting the private native slider or its value.
@@ -844,12 +909,122 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     [self go:Now];
     NSCAssert(systemVolumeView==volume&&volume.superview==self.view&&!volume.hidden,@"Volume view replaced on player return");
     if([args containsObject:@"-LunavoPreviewProfile"]){[self go:Prefs];}
+    else if([args containsObject:@"-LunavoPreviewRooms"]||[args containsObject:@"-LunavoPreviewRoomDetail"]){
+      NSDictionary *room=@{@"id":@"fixture-room-123",@"name":@"Вечерняя волна",@"status":@"ENABLED",@"owner":@{@"uid":uid,@"name":@"Тестовый владелец",@"status":@"ACTIVE"},@"members":@[@{@"uid":uid,@"name":@"Тестовый владелец",@"status":@"ACTIVE"},@{@"uid":@"12345",@"name":@"Анна",@"status":@"ACTIVE"}],@"wave":@{@"seeds":@[@"fixture:server-returned-room-seed"]}};
+      NSCAssert(servicePlayableRoomSeeds(room,@"fixture-room-123",uid)!=nil,@"Preview room guard must recognize returned seed");
+      if([args containsObject:@"-LunavoPreviewRoomDetail"]){[self previewLibraryAudit];serviceOrigin=Collection;serviceSection=ServiceRoom;serviceRoom=room;serviceRows=[NSArray new];[self go:Services];
+        dispatch_after(dispatch_time(0,500000000),dispatch_get_main_queue(),^{NSCAssert(self->page==Services&&self->serviceSection==ServiceRoom,@"Wrong room management page");[self previewRoomProof:@"RoomDetail" root:self.view labels:@[@"Совместная волна",@"Вечерняя волна",@"Активна",@"Анна"]];});}
+      else {[self go:Home];previewRoomResponse=@[@{@"id":@"fixture-room-123",@"name":@"Вечерняя волна",@"status":@"ENABLED"}];previewRoomDetails=@{@"fixture-room-123":room};NSCAssert(serviceRoomChoices(previewRoomResponse,uid).count==1,@"Sparse room summary must remain selectable");
+        dispatch_after(dispatch_time(0,500000000),dispatch_get_main_queue(),^{[self chooseJointWave];});}
+    }
     else if(![args containsObject:@"-LunavoPreviewNow"]){UIButton *tab=[UIButton new];tab.tag=Lyrics;[self panel:tab];}
     return;
   }
 #endif
   [self maybeShowSystemVolumeNotice];
 }
+#ifdef LUNAVO_CI_OFFLINE
+static BOOL previewHasLabel(UIView *root,NSString *expected){
+  if(root.hidden||root.alpha<.01)return 0;
+  if([root isKindOfClass:[UILabel class]]&&[((UILabel *)root).text isEqualToString:expected]&&root.bounds.size.width>0&&root.bounds.size.height>0)return 1;
+  for(UIView *child in root.subviews)if(previewHasLabel(child,expected))return 1;return 0;
+}
+// Only the explicitly launched offline Simulator fixture uses this path.
+// No requests or audio playback; check actual saved index, migration and the
+// native views removed/retained by the user-facing history simplification.
+- (void)previewLibraryAudit {
+  NSCAssert([uid isEqualToString:@"4242"],@"Expected isolated library fixture account");
+  LunavoTrackMenuController *menu=[LunavoTrackMenuController new];menu.collectionMode=1;
+  [[menu playlistForm:0] assertPlaylistFormAndSave:@"Compact" width:320 height:285];
+  [[menu playlistForm:0] assertPlaylistFormAndSave:@"Phone" width:393 height:680];
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSCAssert([fm createDirectoryAtPath:savedFolder() withIntermediateDirectories:YES attributes:nil error:0],@"Fixture saved folder unavailable");
+  NSString *indexPath=savedPath(@"index.json");
+  NSData *priorBytes=[NSData dataWithContentsOfURL:[NSURL fileURLWithPath:indexPath]];
+  NSArray *prior=savedIndex();NSCAssert(prior!=nil,@"Fixture saved index malformed");
+  NSString *fixtureID,*fixtureName,*fixturePath;
+  do{fixtureID=F(@"%u",900000000u+arc4random_uniform(100000000));fixtureName=F(@"%@.wav",fixtureID);fixturePath=savedPath(fixtureName);}while([fm fileExistsAtPath:fixturePath]);
+  NSData *wave=[NSData dataWithContentsOfURL:[[NSBundle mainBundle] URLForResource:@"LunavoPreviewSilence" withExtension:@"wav"]];
+  NSCAssert(wave.length&&[wave writeToFile:fixturePath options:1 error:0],@"Fixture silent saved file unavailable");
+  NSDictionary *saved=@{@"id":fixtureID,@"title":@"Тестовая сохранённая запись",@"artists":@[@{@"name":@"Тестовый исполнитель"}],@"savedFile":fixtureName,@"durationMs":@228000};
+  NSMutableArray *newIndex=[prior mutableCopy];[newIndex addObject:saved];
+  NSCAssert(writeSavedIndex(newIndex),@"Fixture saved index write failed");
+
+  NSString *other=@"recent.v1.4243";id otherPrior=[DEF objectForKey:other];
+  [DEF setObject:@[@"retired"] forKey:@"recent.v1.device"];[DEF setObject:@[@"retired"] forKey:@"recent.v1.4242"];[DEF setObject:@[@"retired"] forKey:@"waveHeard.v1.4242"];
+  [DEF setObject:@[@"other account fixture"] forKey:other];
+  [self removeRetiredHistoryForAccount:uid];
+  NSCAssert(![DEF objectForKey:@"recent.v1.device"]&&![DEF objectForKey:@"recent.v1.4242"]&&![DEF objectForKey:@"waveHeard.v1.4242"]&&[[DEF objectForKey:other] isEqual:@[@"other account fixture"]],@"History migration touched the wrong account");
+  if(otherPrior)[DEF setObject:otherPrior forKey:other];else [DEF removeObjectForKey:other];
+  NSCAssert([savedIndex().lastObject isEqual:saved]&&regularFile(fixturePath),@"History migration damaged saved audio");
+
+  [self readRecordings];[self go:Collection];
+  NSCAssert(previewHasLabel(self.view,@"Мои плейлисты")&&previewHasLabel(self.view,@"Сохранённые")&&previewHasLabel(self.view,@"Совместная волна")&&!previewHasLabel(self.view,@"Совместные плейлисты")&&!previewHasLabel(self.view,@"На этом устройстве"),@"Collection controls do not match cloud-only history/room contract");
+  [self go:Recordings];
+  NSCAssert(previewHasLabel(self.view,@"Сохранённые из Lunavo · без интернета")&&previewHasLabel(self.view,@"Тестовая сохранённая запись")&&[self savedEntry:fixtureID],@"Saved recordings native view was lost");
+  id demo=@{@"id":@"42001",@"title":@"Тестовый трек облачной истории",@"artists":@[@{@"name":@"Тестовый исполнитель"}],@"durationMs":@180000};
+  activePlaylist=@{@"uid":uid,@"kind":@"12",@"title":@"Тестовый обычный плейлист"};
+  playlistSongs=@[demo];playlistLoading=0;playlistError=nil;[self go:PlaylistSongs];
+  NSCAssert(previewHasLabel(self.view,@"Тестовый обычный плейлист")&&previewHasLabel(self.view,@"Тестовый трек облачной истории")&&[self serviceOwnPlaylist:activePlaylist],@"Ordinary owned playlist native view was lost");
+
+  serviceOrigin=Collection;serviceSection=ServiceHistory;serviceBusy=0;serviceError=nil;serviceRows=nil;[self go:Services];
+  NSArray *cloud=serviceHistoryRows(@{@"historyTracks":@[@{@"type":@"track",@"data":@{@"itemId":@{@"trackId":@"42001"},@"fullModel":demo}},@{@"type":@"track",@"data":@{@"itemId":@{@"trackId":@"42002"}}}]});
+  NSCAssert(cloud.count==2,@"Cloud fixture parser failed");
+  [self serviceHistoryFinish:cloud details:[NSDictionary new]];
+  NSCAssert(previewHasLabel(self.view,@"История")&&previewHasLabel(self.view,@"Тестовый трек облачной истории")&&previewHasLabel(self.view,@"Трек не загружен")&&!previewHasLabel(self.view,@"На этом устройстве")&&!previewHasLabel(self.view,@"Обновить")&&!previewHasLabel(self.view,@"Совместные плейлисты"),@"Cloud-only history controls incorrect");
+  id pending=@{@"id":@"fixture-pending",@"status":@"DRAFT",@"name":@"Новая совместная волна",@"owner":@{@"uid":uid,@"status":@"ACTIVE"}};
+  serviceSection=ServiceRooms;serviceRows=@[@{@"pending":pending}];[self draw];[self.view layoutIfNeeded];
+  NSCAssert(previewHasLabel(self.view,@"Ждём принятия приглашения")&&previewHasLabel(self.view,@"Скопировать ссылку")&&!previewHasLabel(self.view,@"Новая совместная волна"),@"Pending invite must not be a wave card");
+  serviceSection=ServiceRoom;serviceRoom=pending;serviceRows=@[];[self draw];[self.view layoutIfNeeded];
+  NSCAssert(previewHasLabel(self.view,@"Скопировать ссылку")&&!previewHasLabel(self.view,@"Запустить общую волну")&&!previewHasLabel(self.view,@"Переименовать"),@"Pending owner controls must be invitation-only");
+  // Exercise the real details renderer and chooser row projection with
+  // a confirmed room whose only other member has left, then unnamed membership.
+  id owner=@{@"uid":uid,@"status":@"ACTIVE"};
+  NSMutableDictionary *ready=[@{@"id":@"fixture-async",@"name":@"Тестовая волна",@"status":@"ENABLED",@"owner":owner,@"members":@[owner,@{@"uid":@"4343",@"name":@"Бывший участник",@"status":@"INACTIVE_EXIT"}],@"wave":@{@"seeds":@[@"fixture:async"]}} mutableCopy];
+  NSArray *choices=serviceRoomChoices(@[ready],uid);
+  id candidate=serviceRoomChoiceDetail(choices.firstObject,ready,uid);
+  NSArray *rows=[self roomChooserRows:@[candidate]];
+  NSCAssert(rows.count==1&&[get(rows.firstObject,@"action") integerValue]==MenuRoomPlay&&[get(rows.firstObject,@"title") isEqualToString:@"Тестовая волна"]&&![str(get(rows.firstObject,@"note")) length],@"No named partner must not gate a confirmed wave");
+  serviceRoom=ready;[self draw];[self.view layoutIfNeeded];
+  BOOL playEnabled=0;
+  for(UIView *view in body.subviews)if([view isKindOfClass:[UIButton class]]&&view.tag==RoomPlay)playEnabled=((UIButton *)view).enabled;
+  NSCAssert(playEnabled&&!previewHasLabel(self.view,@"Участники")&&!previewHasLabel(self.view,@"Пока нет активных участников")&&!previewHasLabel(self.view,@"Нет активных собеседников"),@"Unknown partner names should not add placeholder labels");
+  ready[@"members"]=@[owner,@{@"uid":@"4343",@"name":@"Друг",@"status":@"ACTIVE",@"online":@NO}];
+  [self draw];[self.view layoutIfNeeded];
+  NSCAssert(previewHasLabel(self.view,@"Участники")&&previewHasLabel(self.view,@"Друг")&&!previewHasLabel(self.view,@"Слушаете с"),@"Membership is not current playback or online status");
+  id denied=@{@"id":@"42002",@"available":@NO,@"title":@"Тестовая недоступная запись"};
+  id mixed=serviceLikesView(@[@"42002",@"42001",@"42003"],@{@"42001":demo},@{@"42002":denied},@[]);
+  likes=[get(mixed,@"models") mutableCopy];likesViewRows=get(mixed,@"rows");[self go:Likes];[self.view layoutIfNeeded];
+  NSCAssert(previewHasLabel(self.view,@"Тестовая недоступная запись")&&previewHasLabel(self.view,@"Недоступен")&&previewHasLabel(self.view,@"Тестовый трек облачной истории")&&displayedRows.count==1&&displayedRows[0]==demo,@"Unavailable row must not enter the playback list");
+  likesViewRows=nil;[likes removeAllObjects];
+  NSMutableArray *longLikes=[NSMutableArray new];
+  for(NSUInteger i=1;i<=301;i++)[longLikes addObject:F(@"%lu",i)];
+  favoriteRefs=longLikes;favoriteIDs=serviceCollectionIDs(longLikes);likesOffset=150;likesIDsFresh=1;[self draw];[self.view layoutIfNeeded];
+  NSCAssert(previewHasLabel(self.view,@"151–300 из 301"),@"Liked pager did not preserve total membership");
+  UIButton *next=nil,*previous=nil;
+  for(UIView *view in body.subviews)if([view isKindOfClass:[UIButton class]]){
+    if([view.accessibilityLabel isEqualToString:@"Следующая страница"])next=(UIButton *)view;
+    if([view.accessibilityLabel isEqualToString:@"Предыдущая страница"])previous=(UIButton *)view;
+  }
+  NSCAssert(next&&previous&&next.enabled&&previous.enabled&&next.tag==300&&previous.tag==0&&next.bounds.size.width>=44&&CGRectGetMaxX(next.frame)<=body.bounds.size.width,@"Liked pager controls clipped or target wrong page");
+  readingLikes=1;[self pageLikes:next];NSCAssert(likesOffset==150,@"A pending read must block another page turn");readingLikes=0;
+  favoriteRefs=favoriteIDs=nil;likesIDsFresh=0;likesOffset=0;
+  NSCAssert([fm removeItemAtPath:fixturePath error:0],@"Fixture audio cleanup failed");
+  if(priorBytes)NSCAssert([priorBytes writeToFile:indexPath options:1 error:0],@"Fixture index restore failed");
+  else NSCAssert([fm removeItemAtPath:indexPath error:0],@"Fixture index cleanup failed");
+  [self readRecordings];activePlaylist=nil;playlistSongs=nil;
+  NSString *proof=[NSHomeDirectory() stringByAppendingString:@"/tmp/lunavo-preview-library-audit.txt"];
+  NSData *evidence=[@"cloud-history saved-files ordinary-playlists scoped-migration" dataUsingEncoding:4];
+  NSCAssert([evidence writeToFile:proof options:1 error:0],@"Library audit proof unavailable");
+}
+- (void)previewRoomProof:(NSString *)scene root:(UIView *)view labels:(NSArray *)labels {
+  if(!(view.window&&view.bounds.size.width>100&&view.bounds.size.height>100)){NSCAssert(0,@"Room preview did not visibly present");return;}
+  for(NSString *expected in labels)if(!previewHasLabel(view,expected)){NSCAssert(0,@"Missing rendered room label %@",expected);return;}
+  if(previewHasLabel(view,@"Скопировать ID")){NSCAssert(0,@"Room UI leaked internal ID control");return;}
+  NSData *proof=[scene dataUsingEncoding:4];NSString *path=[NSHomeDirectory() stringByAppendingString:@"/tmp/lunavo-preview-room-scene.txt"];
+  BOOL written=[proof writeToFile:path options:1 error:0];if(!written)NSCAssert(0,@"Unable to write Simulator room scene proof");
+}
+#endif
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
   CGSize size = self.view.bounds.size;
@@ -936,13 +1111,19 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   return !s.length||[s isEqualToString:@"Яндекс Музыка"]||
     [s isEqualToString:@"Играет версия без цензуры"]||[s isEqualToString:@"Версия без цензуры"];
 }
+// The history screen owns its own loading/error message. Do not duplicate
+// its source name or display background player status above its track list.
+- (BOOL)showsHeaderStatus:(NSString *)s {
+  return s.length>0&&!(page==Services&&serviceSection==ServiceHistory);
+}
 - (void)notify:(NSString *)s {
   message = s;
   status.text = s;
   if(page==Now)status.hidden=[self hideNowStatus:s];
   BOOL full=page==Now||page==Lyrics||(page==Queue&&queuePanel);
-  if(status&&!full&&body&&renderedPage==page&&headerStatusVisible!=(s.length>0)){
-    headerStatusVisible=s.length>0;
+  BOOL visible=[self showsHeaderStatus:s];
+  if(status&&!full&&body&&renderedPage==page&&headerStatusVisible!=visible){
+    headerStatusVisible=visible;
     double delta=headerStatusVisible?22:-22;
     bodyDefaultFrame.origin.y+=delta;bodyDefaultFrame.size.height-=delta;
     if(updateBanner){CGRect banner=updateBanner.frame;banner.origin.y+=delta;updateBanner.frame=banner;}
@@ -978,6 +1159,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     F(@"%@ · %@",queueToastTitle,queueToastTrack));
 }
 - (void)go:(NSInteger)n restoringPlayerScroll:(BOOL)returning {
+  if(page==Services&&serviceSection==ServiceHistory&&n!=Services)[self pauseCloudHistory];
+  if(page==Home&&n!=Home){++roomPickerRequest;roomPickerLoading=0;}
   if(n!=page||(n==Queue&&renderedQueuePanel!=queuePanel)){[self cancelThemeTransition];[self cancelMiniMotion];[self cancelCardMotion];}
   [self.view endEditing:1];
   BOOL full=n==Now||n==Lyrics||(n==Queue&&queuePanel);
@@ -1533,8 +1716,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   } else {
     NSString *title=page==Home?@"Моя волна":page==Collection?@"Коллекция":
       page==Search?@"Поиск":page==Prefs?@"Профиль":page==Likes?@"Мне нравится":
-      page==Recent?@"История":page==Recordings?@"Сохранённые":page==PlaylistSongs?@"Плейлист":@"Очередь";
-    label(self.view,R(18,y,w-42,44),title,32,LunavoInk);
+      page==Recordings?@"Сохранённые":page==PlaylistSongs?@"Плейлист":page==Services?[self serviceTitle]:@"Очередь";
+    UILabel *pageTitle=label(self.view,R(18,y,w-42,44),title,32,LunavoInk);if(page==Services){pageTitle.adjustsFontSizeToFitWidth=1;pageTitle.minimumScaleFactor=.72;}
     art(self.view,R(width-48,y+7,30,30),logo,10);
   }
   status = nil;updateBanner=nil;
@@ -1548,7 +1731,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       lyricsTrackMenuButton.accessibilityLabel=F(@"Меню трека · %@",str(get(track,@"title")));}
 
   } else {
-    headerStatusVisible=message.length>0;
+    headerStatusVisible=[self showsHeaderStatus:message];
     status=label(self.view,R(20,y+44,w-4,20),message,13,LunavoMutedInk);
     if(page==Now)status.hidden=[self hideNowStatus:message];
     else if(!full)status.hidden=!headerStatusVisible;
@@ -1638,7 +1821,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     double left = edge;
     for (NSInteger i = 0; i < 4; i++) {
       double dw = i < 2 ? pill : circle;
-      BOOL active = page == destinations[i] || (destinations[i] == Collection && (page == Likes || page == Recent || page == Queue || page == Recordings || page == PlaylistSongs));
+      NSInteger navPage=page==Services?serviceOrigin:page;
+      if(page==Services&&(navPage==Now||navPage==Lyrics))navPage=previous;
+      BOOL active=navPage==destinations[i]||(destinations[i]==Collection&&(navPage==Likes||navPage==Queue||navPage==Recordings||navPage==PlaylistSongs||navPage==Services));
       UIButton *b = [self button:self.view rect:R(left,end,dw,44) title:nil action:@selector(tab:)
                          fill:active ? LunavoAccent : LunavoPanel];
       b.tag = destinations[i];
@@ -1740,6 +1925,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
               action:@selector(backResults)
                 fill:LunavoRaisedPanel];
         pos += 54;
+        if(detailEntity){[self button:body rect:R(0,pos,w,44) title:@"Избранное исполнителя / альбома" action:@selector(serviceFavoriteEntity) fill:LunavoSecondaryPanel];pos+=50;
+          if(detailArtist){[self button:body rect:R(0,pos,w,44) title:@"Похожие исполнители" action:@selector(similarDetailArtists) fill:LunavoPanel];pos+=50;
+            [self button:body rect:R(0,pos,w,44) title:serviceArtistDisliked(artistDislikeModels,detailEntity)?@"Рекомендовать исполнителя снова":@"Не рекомендовать исполнителя" action:@selector(dislikeDetailArtist) fill:LunavoPanel].enabled=!artistDislikeBusy;pos+=50;}}
       }
     } else {
       pos = 8;
@@ -1935,6 +2123,10 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     waveCaption.textAlignment = 1;
     [self updateWave];
     pos += 38;
+    UIButton *joint=[self button:body rect:R(0,pos,w,52) title:nil action:@selector(chooseJointWave) fill:LunavoSecondaryPanel];
+    rounded(joint,LunavoRowRadius);symbolView(joint,R(16,14,24,24),@"person.2.fill",LunavoOnSecondaryPanel);
+    label(joint,R(52,0,w-100,52),roomPickerLoading?@"Загрузка…":@"Совместная волна",17,LunavoOnSecondaryPanel).isAccessibilityElement=0;
+    symbolView(joint,R(w-34,16,20,20),@"chevron.down",LunavoOnSecondaryPanel);joint.accessibilityLabel=@"Совместная волна · выбрать волну";joint.enabled=!roomPickerLoading;pos+=62;
     if (filtersOpen) {
       for (NSInteger g = 0; g < 4; g++) {
         if (g != filterGroup) continue;
@@ -1977,8 +2169,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     }
     [self button:body
             rect:R(0, pos, w, 50)
-           title:@"История прослушивания"
-          action:@selector(showRecent)
+           title:@"История"
+          action:@selector(showCloudHistory)
             fill:LunavoRaisedPanel];
     pos += 60;
     if (!uid) {
@@ -1993,8 +2185,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (page == Collection) {
     NSArray *titles=@[@"Мне нравится",@"Сохранённые",@"История",@"Очередь"];
     NSArray *glyphs=@[@"heart.fill",@"arrow.down.circle.fill",@"clock.fill",@"music.note.list"];
-    NSArray *subtitles=@[@"Любимые треки",@"Без интернета",@"Недавние треки",@"Что играет дальше"];
-    NSInteger dest[]={Likes,Recordings,Recent,Queue};
+    NSArray *subtitles=@[@"Любимые треки",@"Без интернета",@"Яндекс Музыка",@"Что играет дальше"];
+    NSInteger dest[]={Likes,Recordings,Services,Queue};
     BOOL showSaved=recordings.count||savedIndexError||[self anyDownloads]||saveTask||batchActive;
     double cw=showSaved?(w-8)/2:w;pos=4;
     for(NSInteger i=0;i<(showSaved?2:1);i++){
@@ -2003,13 +2195,13 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       UIView *tile=[UIView new];tile.frame=R(12,12,46,46);
       tile.backgroundColor=rgb(i==0?LunavoAccent:LunavoAlternateAccent);tile.userInteractionEnabled=0;rounded(tile,15);
       [card addSubview:tile];symbolView(tile,R(11,11,24,24),glyphs[i],i==0?LunavoOnAccent:LunavoOnAlternateAccent);
-      label(card,R(12,65,cw-24,23),titles[i],cw<145?14:16,i==0?LunavoOnAccentCard:LunavoOnAlternateCard);
+      UILabel *cardTitle=label(card,R(12,65,cw-24,23),titles[i],cw<145?14:16,i==0?LunavoOnAccentCard:LunavoOnAlternateCard);cardTitle.adjustsFontSizeToFitWidth=1;cardTitle.minimumScaleFactor=.65;
       label(card,R(12,89,cw-24,18),subtitles[i],12,i==0?LunavoOnAccentCard:LunavoOnAlternateCard);
     }
     pos+=132;
     for(NSInteger i=2;i<4;i++){
       UIButton *row=[self button:body rect:R(0,pos,w,64) title:nil
-          action:i==2?@selector(showRecent):@selector(tab:) fill:LunavoMutedPanel];
+          action:i==2?@selector(showCloudHistory):@selector(tab:) fill:LunavoMutedPanel];
       rounded(row,LunavoRowRadius);row.tag=dest[i];row.accessibilityLabel=titles[i];
       UIView *tile=[UIView new];tile.frame=R(8,8,48,48);tile.backgroundColor=rgb(LunavoSecondaryPanel);
       tile.userInteractionEnabled=0;rounded(tile,16);[row addSubview:tile];
@@ -2024,17 +2216,28 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     UIView *tile=[UIView new];tile.frame=R(8,8,48,48);tile.userInteractionEnabled=0;tile.backgroundColor=rgb(LunavoSecondaryPanel);rounded(tile,16);[playlists addSubview:tile];
     symbolView(tile,R(12,12,24,24),@"music.note.list",LunavoOnSecondaryPanel);label(playlists,R(68,8,w-110,24),@"Мои плейлисты",17,LunavoInk);
     label(playlists,R(68,33,w-110,20),@"Создать, открыть или удалить",13,LunavoMutedInk);symbolView(playlists,R(w-34,22,20,20),@"chevron.right",LunavoMutedInk);pos+=72;
+    pos=[self serviceEntry:pos width:w section:ServiceArtists title:@"Любимые исполнители"];
+    pos=[self serviceEntry:pos width:w section:ServiceDislikedArtists title:@"Не рекомендовать исполнителей"];
+    pos=[self serviceEntry:pos width:w section:ServiceAlbums title:@"Любимые альбомы"];
+    pos=[self serviceEntry:pos width:w section:ServiceRooms title:@"Совместная волна"];
   }
+  if(page==Services)pos=[self drawMusicServices:w];
   if(page==PlaylistSongs){
     [self button:body rect:R(0,4,w,44) title:@"‹ Мои плейлисты" action:@selector(backToPlaylists) fill:LunavoPanel];
-    label(body,R(0,56,w,34),str(get(activePlaylist,@"title")),22,LunavoInk);pos=94;
+    art(body,R(0,56,70,70),servicePlaylistCover?:logo,16);label(body,R(82,60,w-82,32),str(get(activePlaylist,@"title")),21,LunavoInk);
+    label(body,R(82,94,w-82,24),@"Плейлист",13,LunavoMutedInk);pos=136;
+    if([self serviceOwnPlaylist:activePlaylist]){[self button:body rect:R(0,pos,w*.59-4,44) title:@"Загрузить обложку" action:@selector(serviceChooseCover) fill:LunavoPanel].enabled=!serviceCoverBusy;[self button:body rect:R(w*.59+4,pos,w*.41-4,44) title:@"Убрать" action:@selector(serviceClearCover) fill:LunavoPanel].enabled=!serviceCoverBusy;pos+=52;}
+    if(activePlaylist)pos=[self serviceEntry:pos width:w section:ServiceRecommendations title:@"Рекомендации к плейлисту"];
     if(playlistLoading){label(body,R(0,pos,w,44),@"Загружаем плейлист…",15,LunavoMutedInk);pos+=52;}
     else if(playlistError.length){UILabel *note=label(body,R(0,pos,w,52),playlistError,15,LunavoMutedInk);note.numberOfLines=2;pos+=56;
       [self button:body rect:R(0,pos,w,44) title:@"Повторить" action:@selector(retryPlaylistSongs) fill:LunavoSecondaryPanel];pos+=50;}
   }
-  if (page == Likes || page == Queue || page == Recent || page == Recordings) {
+  if (page == Likes || page == Queue || page == Recordings) {
     pos=4;
     if(full&&page==Queue){label(body,R(0,0,w,42),@"Очередь",28,LunavoInk);pos=48;}
+    if(page==Likes&&likesLoadNote.length){label(body,R(0,pos,w,50),likesLoadNote,14,LunavoMutedInk).numberOfLines=3;pos+=54;
+      [self button:body rect:R(0,pos,w,44) title:readingLikes?@"Обновляем…":@"Повторить обновление" action:@selector(loadLikes) fill:LunavoPanel].enabled=!readingLikes;pos+=52;}
+    else if(page==Likes&&readingLikes&&!likes.count){label(body,R(0,pos,w,42),@"Загружаем избранное…",15,LunavoMutedInk);pos+=48;}
     if(page==Likes&&(batchActive||[self canSaveFavorites])){
       batchButton=[self button:body rect:R(0,pos,w,48)
           title:batchActive?@"Остановить сохранение":@"Сохранить все доступные офлайн"
@@ -2050,25 +2253,26 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     }
   }
   if (page == Search || page == Likes || page == Queue ||
-      page == Recent || page == Recordings || page==PlaylistSongs) {
+      page == Recordings || page==PlaylistSongs) {
     NSArray *items = page == Queue    ? queue
                      : page == Likes  ? likes
                      : page == Search ? rows
-                     : page == Recordings ? recordings : page==PlaylistSongs?playlistSongs:recent;
+                     : page == Recordings ? recordings : playlistSongs;
     displayedRows=[items copy];
-    if (!items.count&&!(page==PlaylistSongs&&(playlistLoading||playlistError.length))) {
+    if(page==Likes)pos=[self drawLikesPager:pos width:w];
+    if (!items.count&&!(page==Likes&&likesViewRows.count)&&!(page==PlaylistSongs&&(playlistLoading||playlistError.length))) {
       UIView *empty=[UIView new];empty.frame=R(0,pos,w,116);empty.backgroundColor=rgb(LunavoMutedPanel);
       rounded(empty,22);[body addSubview:empty];
       symbolView(empty,R(w/2-14,16,28,28),page==Search?@"magnifyingglass":@"music.note.list",LunavoMutedInk);
       UILabel *note=label(empty,R(12,52,w-24,52),
-          page==Search?(query.length?(rows?@"Ничего не нашлось":@"Результаты появятся здесь"):@"Найдите трек, альбом или исполнителя"):@"Здесь пока пусто",
+          page==Search?(query.length?(rows?@"Ничего не нашлось":@"Результаты появятся здесь"):@"Найдите трек, альбом или исполнителя"):page==Likes&&(likesLoadNote.length||readingLikes)?@"Записи пока не получены":@"Здесь пока пусто",
           15,LunavoMutedInk);note.numberOfLines=2;note.textAlignment=1;pos+=124;
     }
     NSUInteger start=clampListCursor(page==Queue?queueOffset:page==Recordings?recordingOffset:page==PlaylistSongs?playlistOffset:0,items.count);
     if(page==Queue)queueOffset=start;
     if(page==Recordings)recordingOffset=start;
     if(page==PlaylistSongs)playlistOffset=start;
-    NSUInteger endRow = items.count;
+    NSUInteger endRow = page==Likes&&likesViewRows?likesViewRows.count:items.count;
     if ((page == Queue || page == Recordings || page==PlaylistSongs) && items.count > 60) {
       if (endRow > start + 60)
         endRow = start + 60;
@@ -2083,10 +2287,12 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     }
     rowsTop = pos;
     for (NSUInteger i = start; i < endRow; i++) {
-      id t = items[i];
+      id projection=page==Likes&&likesViewRows?likesViewRows[i]:nil,disabled=get(projection,@"disabled");
+      NSUInteger actionIndex=projection?[get(projection,@"index") integerValue]:i;
+      id t = disabled?:items[actionIndex];
       NSInteger kind = page == Search && !searchParent ? [self resultKind:t] : 0;
       BOOL group = kind != 0;
-      BOOL sameTrack=!group&&track&&[sid(t) isEqualToString:sid(track)];
+      BOOL sameTrack=!disabled&&!group&&track&&[sid(t) isEqualToString:sid(track)];
       BOOL current=page==Queue?queueRowIsCurrent(i,index,sameTrack):sameTrack;
       UIView *row = [UIView new];
       row.frame = R(0,pos,w,TrackRowHeight);
@@ -2094,7 +2300,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       row.backgroundColor = rgb(focused?LunavoAlternateCard:current?LunavoSecondaryPanel:LunavoMutedPanel);
       rounded(row,LunavoRowRadius);
       [body addSubview:row];
-      double reserve = group ? 0 : 48;
+      double reserve = group||disabled ? 0 : 48;
       NSString *src = artURL(t, @"100x100");
       UIImage *preview =
           current && cover ? cover : [imageCache objectForKey:src];
@@ -2106,17 +2312,16 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
             str(get(t, group && kind == 1 ? @"name" : @"title")), 16,
             focused?LunavoOnAlternateCard:current?LunavoOnSecondaryPanel:LunavoInk);
       UILabel *rowSubtitle=label(row, R(68,34,w-82-reserve,20),
-            page == Recent             ? F(@"%@   ·   %@",
-                                           clockText(str(get(t, @"savedAt")).doubleValue),
-                               get(t, @"local") ? @"Сохранённые" : artists(t))
-            : group && kind == 1 ? @"Исполнитель"
+            disabled?(artists(t).length?F(@"%@ · Недоступен",artists(t)):@"Недоступен"):group && kind == 1 ? @"Исполнитель"
             : current && [self versionBadge] ? @"Без цензуры"
                                        : artists(t),
             13, focused?LunavoOnAlternateCard:current?LunavoOnSecondaryPanel:LunavoMutedInk);
+      rowTitle.adjustsFontSizeToFitWidth=1;rowTitle.minimumScaleFactor=.82;rowSubtitle.adjustsFontSizeToFitWidth=1;rowSubtitle.minimumScaleFactor=.85;
       rowTitle.isAccessibilityElement=0;rowSubtitle.isAccessibilityElement=0;
+      if(disabled){row.isAccessibilityElement=1;row.accessibilityLabel=F(@"%@ · %@",rowTitle.text,rowSubtitle.text);pos+=TrackRowStride;continue;}
       UIButton *b = group?[self button:row rect:R(0,0,w,TrackRowHeight) title:nil action:@selector(selectRow:) fill:0]
         :[self trackButton:row rect:R(0,0,w-reserve,TrackRowHeight) row:1];
-      b.tag = i;
+      b.tag = actionIndex;
       b.accessibilityLabel=F(@"%@ · %@",rowTitle.text,current&&[self versionBadge]?F(@"%@ · Версия без цензуры",artists(t)):rowSubtitle.text);if(current)b.accessibilityTraits|=UIAccessibilityTraitSelected;
       if (!group) {
         UIButton *edit =
@@ -2125,11 +2330,12 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
                   name:@"ellipsis"
                 action:@selector(rowTrackMenu:)
                   fill:0];
-        edit.tag = i;
+        edit.tag = actionIndex;
         edit.accessibilityLabel = @"Меню трека";
       }
       pos+=TrackRowStride;
     }
+    if(page==Likes&&favoriteRefs.count>ServiceLikesPageLimit&&endRow>8)pos=[self drawLikesPager:pos width:w];
   }
   if (page == Now) {
     double textW=w-16;
@@ -3073,13 +3279,14 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (void)backResults {
   request++;
   rows = searchParent;
-  searchParent = nil;detailFocusID=nil;
+  searchParent = nil;detailFocusID=nil;detailEntity=nil;
   [self draw];body.contentOffset=(CGPoint){0,clampScrollOffset(searchParentOffset,body.contentSize.height,body.bounds.size.height)};
 }
 - (void)submit {
   [self.view endEditing:1];
   if (page == Prefs) {
     if (uid) {
+      [self finishListening:ListeningOther];[self resetListening];
       audioInterruptionCancelResume(&audioInterruption);
       epoch++;
       request++;
@@ -3094,7 +3301,6 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       localPlaybackPath = nil;
       token = nil;
       uid = nil;
-      recent = nil;
       resumeID = nil;
       wantsPlay=loading=0;
       resumeSeconds = 0;
@@ -3110,17 +3316,13 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       lyricGeneration++;
       [imageTask cancel];
       saveAccount(nil);
-      [DEF setObject:@"" forKey:@"resumeUser"];
-      [DEF setObject:@"" forKey:@"resumeQueue"];
-      [DEF setObject:@"" forKey:@"resumeTrack"];
-      [DEF setObject:@"" forKey:@"resumeTime"];
       [self cancelWaveRequest];
-      waveID = nil;waveSeeds=nil;waveHistory=(WaveHistory){0};
+      waveID = nil;servicePlayingRoom=nil;waveSeeds=nil;waveHistory=roomWaveHistory=(WaveHistory){0};
       filtersOpen = 0;
       [self configureWave:nil];
       [self commands:0];
-      ++authEpoch; [self resetTrackMenuData]; [likeActions removeAllObjects]; readingLikes=writingLike=0;
-      [likes removeAllObjects];favoriteIDs=nil;
+      ++authEpoch; [self resetTrackMenuData];[self resetMusicServices]; [likeActions removeAllObjects]; readingLikes=writingLike=0;
+      [likes removeAllObjects];favoriteIDs=favoriteRefs=nil;likesViewRows=nil;likesOffset=0;likesLoadNote=nil;likesIDsFresh=0;
       [self notify:@"Вы вышли из аккаунта"];
       [self draw];
       return;
@@ -3168,6 +3370,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
        }];
 }
 - (void)authenticate:(NSString *)candidate remember:(BOOL)remember {
+  [self finishListening:ListeningOther];[self resetListening];
   NSInteger generation = ++authEpoch;
   waiting = authBusy = 1;
   [self notify:@"Проверяем аккаунт…"];
@@ -3175,16 +3378,18 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if (generation != self->authEpoch)
       return;
     id account = get(get(json(d), @"result"), @"account");
-    NSString *num = str(get(account, @"uid"));
+    NSString *num = menuID(get(account, @"uid"));
     if (!num.length) {
       [self stopAuth:@"Не удалось проверить вход. Повторите попытку"];
       return;
     }
     [self->likeActions removeAllObjects]; [self->likes removeAllObjects];
-    self->favoriteIDs=nil; self->readingLikes=self->writingLike=0;
-    [self resetTrackMenuData];
-    if(![self->uid isEqualToString:num]){
-      [self cancelWaveRequest];self->waveID=nil;self->waveSeeds=nil;self->waveHistory=(WaveHistory){0};
+    self->favoriteIDs=self->favoriteRefs=nil;self->likesViewRows=nil;self->likesOffset=0;self->likesLoadNote=nil;self->likesIDsFresh=0; self->readingLikes=self->writingLike=0;
+    BOOL wasPrivateRoom=self->servicePlayingRoom.length||self->privateRoomTrack;
+    [self resetTrackMenuData];[self resetMusicServices];
+    if(wasPrivateRoom||![self->uid isEqualToString:num]){
+      [self cancelWaveRequest];self->waveID=nil;self->servicePlayingRoom=nil;self->waveSeeds=nil;self->waveHistory=self->roomWaveHistory=(WaveHistory){0};
+      if(wasPrivateRoom){[self pausePlayback:@"Совместная волна завершена" cancelResume:1];self->track=serviceMarkRoomTrack(self->track);self->privateRoomTrack=self->track!=nil;self->queue=self->track?@[self->track]:nil;self->index=self->track?0:-1;}
     }
     self->token = candidate;
     self->uid = num;
@@ -3196,7 +3401,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
             if (self->page == Home && self->filtersOpen)
               [self draw];
           });
-    [self restoreRecent];
+    [self removeRetiredHistoryForAccount:num];
     self->accountName = str(get(account, @"displayName"));
     if (!self->accountName.length)
       self->accountName = str(get(account, @"login"));
@@ -3213,36 +3418,19 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   });
 }
 #import "TrackActions.h"
-- (void)loadLikes {
-  if (!uid || readingLikes) return;
-  readingLikes=1;
-  NSInteger generation=authEpoch;
-  fetch(F(@"/users/%@/likes/tracks?if-modified-since-revision=0",uid),token,nil,^(NSData *data) {
+#import "MusicServices.h"
+#import "Listening.h"
+- (void)loadLikesLegacy {
+  if (!uid || authBusy || readingLikes || writingLike) return;
+  readingLikes=1;NSInteger generation=authEpoch;
+  [self menuRequest:F(@"/users/%@/likes/tracks?if-modified-since-revision=0",uid) method:@"GET" body:nil completion:^(id result,NSInteger response,NSString *failure,BOOL stale){
     if(generation!=self->authEpoch)return;
-    NSArray *a=arr(get(get(get(json(data),@"result"),@"library"),@"tracks"));
-    if(!a||a.count>100000){
-      self->readingLikes=0; [self->likeActions removeAllObjects];
-      [self notify:@"Не удалось загрузить отметки «Нравится»"];return;
-    }
-    NSMutableArray *ids=[NSMutableArray new], *allIDs=[NSMutableArray new];
-    NSMutableSet *seen=[NSMutableSet new];
-    for(NSUInteger i=0;i<a.count;i++){
-      NSString *tid=sid(a[i]);
-      if(!s3TrackID(s3ASCII(tid))||[seen containsObject:tid])continue;
-      [seen addObject:tid];[allIDs addObject:tid];if(ids.count<150)[ids addObject:tid];
-    }
-    self->favoriteIDs=allIDs;
-    if(!ids.count) {
-      [self->likes removeAllObjects]; self->readingLikes=0;
-      [self draw]; [self drainLikeActions];return;
-    }
-    fetch(@"/tracks",self->token,F(@"track-ids=%@",esc([ids componentsJoinedByString:@","])),^(NSData *bytes){
-      if(generation!=self->authEpoch)return;
-      NSArray *songs=arr(get(json(bytes),@"result"));
-      if(songs)self->likes=[[self tracks:songs] mutableCopy];
-      self->readingLikes=0;[self draw];[self drainLikeActions];
-    });
-  });
+    NSArray *refs=failure?nil:serviceLegacyRefs(get(get(result,@"library"),@"tracks"),self->likesIDsFresh?self->favoriteRefs:nil);
+    if(!refs){self->readingLikes=0;self->likesLoadNote=@"Не удалось обновить избранное. Сохранённые записи оставлены.";[self draw];
+      if(self->likesIDsFresh)[self drainLikeActions];else{[self->likeActions removeAllObjects];self->likesLoadNote=@"Избранное не обновлено. Повторите попытку.";[self draw];}return;}
+    [DEF setBool:1 forKey:[self serviceCollectionRetryKey]];
+    [self serviceBeginLikedRefs:refs revision:nil start:self->likesOffset account:generation];
+  }];
 }
 - (NSString *)waveKey:(NSInteger)g {
   return F(@"wave.%@.%ld", uid ?: @"guest", (long)g);
@@ -3313,7 +3501,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (void)waveCircle {
   if (waveID && track)
     [self open];
-  else if (!waveRequest)
+  else if (!waveRequest&&!wavePreparing)
     [self wave];
 }
 - (void)orbitGroup:(UIButton *)b {
@@ -3325,7 +3513,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   filterGroup = filtersOpen ? b.tag : -1;
   [self draw];
   if(filtersOpen && body.contentSize.height > body.bounds.size.height) {
-    double y=waveLayout(width-36).height+42;
+    double y=waveLayout(width-36).height+102;
     [body scrollRectToVisible:R(0,y,width-36,172) animated:!UIAccessibilityIsReduceMotionEnabled()];
   }
 }
@@ -3345,7 +3533,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [self filtersChanged];
 }
 - (void)filtersChanged {
-  BOOL pending = waveRequest != nil;
+  BOOL pending = waveRequest != nil||wavePreparing;
   [self cancelWaveRequest];
   if ((waveID && track) || pending)
     [self requestWave:waveID && track];
@@ -3353,24 +3541,25 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 }
 - (void)updateWave {
   BOOL active = waveID && track;
-  NSString *title = (waveRequest && !active) ? @"Отменить запуск"
+  NSString *title = ((waveRequest||wavePreparing) && !active) ? @"Отменить запуск"
                     : !active   ? @"Включить волну"
                     : wantsPlay ? @"Пауза"
                                 : @"Продолжить волну";
-  if(waveButton){[waveButton setImage:controlImage(waveRequest&&!active?@"xmark":
+  if(waveButton){[waveButton setImage:controlImage((waveRequest||wavePreparing)&&!active?@"xmark":
       active&&wantsPlay?@"pause.fill":@"play.fill",waveButton.bounds.size.height) forState:0];
     waveButton.accessibilityLabel=title;}
   waveCaption.text =
-      waveRequest ? @"Подбираем треки…"
+      (waveRequest||wavePreparing) ? @"Подбираем треки…"
       : active    ? F(@"%@ · %@", str(get(track, @"title")), artists(track))
                   : @"Персональная подборка";
 }
 - (void)cancelWaveRequest {
   waveAdvance++;
   [waveRequest cancel];
-  waveRequest = nil;
+  waveRequest = nil;wavePreparing=0;
 }
 - (void)wave {
+  if(roomPickerLoading){++roomPickerRequest;roomPickerLoading=0;[self draw];}
   if (!uid) {
     [self login];
     return;
@@ -3379,8 +3568,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     [self toggle];
     return;
   }
-  if (waveRequest) {
-    [self cancelWaveRequest];
+  if (waveRequest||wavePreparing) {
+    [self cancelWaveRequest];if(!waveID.length)servicePlayingRoom=nil;
     [self updateWave];
     [self notify:@""];
     return;
@@ -3397,9 +3586,17 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   id item=displayedPins[sender.tag];if([self trackWavePinned:item])[self startTrackWave:item];
 }
 - (NSArray *)waveRecentIDs {
-  NSMutableArray *out=[NSMutableArray new];
-  for(unsigned i=0;i<waveHistory.count;i++)[out addObject:F(@"%s",waveHistory.ids[i])];
-  return out;
+  WaveHistory combined={0};
+  if(uid.length&&!servicePlayingRoom.length){
+    for(NSUInteger i=waveCloudIDs.count;i>0;i--)waveHistoryRemember(&combined,str(waveCloudIDs[i-1]).UTF8String);
+    for(unsigned i=0;i<waveActualHeard.count;i++)waveHistoryRemember(&combined,waveActualHeard.ids[i]);
+  }
+  WaveHistory *sessionHistory=servicePlayingRoom.length?&roomWaveHistory:&waveHistory;
+  for(unsigned i=0;i<sessionHistory->count;i++)waveHistoryRemember(&combined,sessionHistory->ids[i]);
+  BOOL sameScope=waveID.length&&(servicePlayingRoom.length?privateRoomTrack:!privateRoomTrack);
+  if(sameScope){for(NSInteger i=index<0?0:index;i<(NSInteger)queue.count;i++)if(!get(queue[i],@"local")&&(servicePlayingRoom.length||!servicePrivateRoomTrack(queue[i])))waveHistoryRemember(&combined,[self waveFullTrackID:queue[i]].UTF8String);
+    if(track&&!get(track,@"local")&&(servicePlayingRoom.length||!servicePrivateRoomTrack(track)))waveHistoryRemember(&combined,[self waveFullTrackID:track].UTF8String);}
+  NSMutableArray *out=[NSMutableArray new];for(unsigned i=0;i<combined.count;i++)[out addObject:F(@"%s",combined.ids[i])];return out;
 }
 - (NSString *)waveFullTrackID:(id)item {
   NSString *full=menuFullID(item);
@@ -3408,20 +3605,34 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   return parts.count==2&&menuID(parts[1])?F(@"%@:%@",full,parts[1]):full;
 }
 - (void)rememberWaveTrack:(id)item {
-  if(item&&!get(item,@"local"))waveHistoryRemember(&waveHistory,[self waveFullTrackID:item].UTF8String);
+  if(item&&!get(item,@"local")&&(servicePlayingRoom.length||!servicePrivateRoomTrack(item)))waveHistoryRemember(servicePlayingRoom.length?&roomWaveHistory:&waveHistory,[self waveFullTrackID:item].UTF8String);
 }
 - (NSArray *)newWaveTracks:(id)sequence {
   NSMutableArray *out=[NSMutableArray new];
+  WaveHistory excluded={0};NSArray *recentIDs=[self waveRecentIDs];for(NSUInteger i=0;i<recentIDs.count;i++)waveHistoryRemember(&excluded,str(recentIDs[i]).UTF8String);
   NSMutableSet *seen=[NSMutableSet new];
+  // The server's bounded queue is only a hint; still reject locally known
+  // recent recordings (by bare track ID across album editions) after a reply.
+  if(!servicePlayingRoom.length&&uid.length){
+    for(NSUInteger i=0;i<waveCloudIDs.count&&i<WaveHistoryLimit;i++){
+      NSString *key=menuID([str(waveCloudIDs[i]) componentsSeparatedByString:@":"].firstObject);if(key)[seen addObject:key];
+    }
+    for(unsigned i=0;i<waveActualHeard.count;i++){
+      NSString *key=menuID([F(@"%s",waveActualHeard.ids[i]) componentsSeparatedByString:@":"].firstObject);if(key)[seen addObject:key];
+    }
+  }
+  if(waveID.length&&(servicePlayingRoom.length?privateRoomTrack:!privateRoomTrack))for(NSUInteger i=0;i<queue.count;i++){NSString *key=menuTrackID(queue[i]);if(key&&!get(queue[i],@"local")&&(servicePlayingRoom.length||!servicePrivateRoomTrack(queue[i])))[seen addObject:key];}
   NSArray *songs=[self tracks:sequence];
   for(NSUInteger i=0;i<songs.count;i++){
     id item=songs[i];NSString *full=[self waveFullTrackID:item],*key=sid(item);
-    if(!full.length||waveHistoryContains(&waveHistory,full.UTF8String)||[seen containsObject:key])continue;
+    if(!full.length||waveHistoryContains(&excluded,full.UTF8String)||[seen containsObject:key])continue;
     [seen addObject:key];[out addObject:item];
   }
   return out;
 }
 - (void)requestWave:(BOOL)refresh station:(NSString *)station {
+  if(roomPickerLoading){++roomPickerRequest;roomPickerLoading=0;}
+  if(servicePlayingRoom){roomWaveHistory=(WaveHistory){0};refresh=0;}servicePlayingRoom=nil;
   BOOL autoplay=!audioInterruption.active&&!audioInterruption.retryPending;
   if(!refresh)audioInterruptionCancelResume(&audioInterruption);
   [self cancelWaveRequest];
@@ -3440,14 +3651,48 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if (!i && !seeds.count)
       [seeds addObject:@"user:onyourwave"];
   }
-  [self rememberWaveTrack:track];
+  if(!privateRoomTrack)[self rememberWaveTrack:track];
   [self loadWaveBatch:seeds refresh:refresh advance:0 renew:1 retry:0 autoplay:autoplay];
 }
 - (void)loadWaveBatch:(NSArray *)seeds refresh:(BOOL)refresh advance:(BOOL)advance
            renew:(BOOL)renew retry:(BOOL)retry autoplay:(BOOL)autoplay {
+  NSString *room=servicePlayingRoom;
+  if(!room.length){
+    if(renew&&!retry&&uid.length&&(!waveCloudAt||CACurrentMediaTime()-waveCloudAt>300)){
+      if(wavePreparing)return;wavePreparing=1;NSInteger generation=++waveAdvance,account=authEpoch,playback=epoch;[self updateWave];
+      NSUInteger historyRevision=historyAckRevision;
+      [self menuRequest:@"/music-history?fullModelsCount=0" method:@"GET" body:nil completion:^(id result,NSInteger response,NSString *error,BOOL stale){
+        if(generation!=self->waveAdvance||account!=self->authEpoch||playback!=self->epoch||self->servicePlayingRoom.length)return;
+        self->wavePreparing=0;NSArray *entries=error?nil:serviceHistoryRows(result);if(entries)[self rememberCloudHistory:entries revision:historyRevision];else self->waveCloudAt=CACurrentMediaTime()-270;
+        [self loadVerifiedWaveBatch:seeds refresh:refresh advance:advance renew:renew retry:retry autoplay:autoplay];
+      }];return;
+    }
+    [self loadVerifiedWaveBatch:seeds refresh:refresh advance:advance renew:renew retry:retry autoplay:autoplay];return;}
+
+  if(wavePreparing)return;
+  wavePreparing=1;NSInteger generation=++waveAdvance,account=authEpoch,playback=epoch;[self updateWave];
+  [self menuRequest:F(@"/wave/rooms/%@",serviceRoomSegment(room)) method:@"GET" body:nil completion:^(id result,NSInteger response,NSString *error,BOOL stale){
+    if(generation!=self->waveAdvance||account!=self->authEpoch||playback!=self->epoch||![self->servicePlayingRoom isEqualToString:room])return;
+    self->wavePreparing=0;[self updateWave];
+    if(error&&response!=401&&response!=403&&response!=404){
+      if(!self->waveID.length)self->servicePlayingRoom=nil;
+      if(advance&&itemSeconds(self->player)>0&&seconds(self->player.currentTime)>=itemSeconds(self->player)-.1)[self pausePlayback:@"Не удалось проверить комнату" cancelResume:1];
+      else [self notify:@"Не удалось проверить комнату. Повторите попытку."];return;
+    }
+    NSArray *verified=error?nil:servicePlayableRoomSeeds(result,room,self->uid);
+    if(!verified){[self cancelWaveRequest];self->waveID=nil;self->waveSeeds=nil;self->servicePlayingRoom=nil;self->roomWaveHistory=(WaveHistory){0};
+      self->queue=self->track?@[self->track]:nil;self->index=self->track?0:-1;
+      [self pausePlayback:@"Совместная волна больше недоступна" cancelResume:1];[self updateWave];[self draw];return;}
+    BOOL needsRenew=renew||![verified isEqualToArray:seeds];
+    [self loadVerifiedWaveBatch:verified refresh:refresh advance:advance renew:needsRenew retry:retry autoplay:autoplay];
+  }];
+}
+- (void)loadVerifiedWaveBatch:(NSArray *)seeds refresh:(BOOL)refresh advance:(BOOL)advance
+           renew:(BOOL)renew retry:(BOOL)retry autoplay:(BOOL)autoplay {
   // Rotor's queue is the bounded recent recommendation exclusion list, not the playback index.
-  NSDictionary *payload=renew?@{@"seeds":seeds,@"queue":[self waveRecentIDs],
-    @"includeTracksInResponse":[NSNumber numberWithBool:1]}:@{@"queue":[self waveRecentIDs]};
+  NSMutableDictionary *payload=[(renew?@{@"seeds":seeds,@"queue":[self waveRecentIDs],
+    @"includeTracksInResponse":[NSNumber numberWithBool:1]}:@{@"queue":[self waveRecentIDs]}) mutableCopy];
+  if(renew&&servicePlayingRoom.length)payload[@"incognito"]=[NSNumber numberWithBool:1];
   NSString *path=renew?@"/rotor/session/new":F(@"/rotor/session/%@/tracks",esc(waveID));
   NSString *bodyText=[[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:payload options:0 error:0] encoding:4];
   NSInteger generation=++waveAdvance,account=authEpoch,playback=epoch;
@@ -3462,7 +3707,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     self->waveRequest=nil;
     if(!valid){[self updateWave];return;}
     id result=get(json(data),@"result");
-    NSString *newID=str(get(result,@"radioSessionId"));
+    NSString *newID=serviceReportID(get(result,@"radioSessionId"));
     NSArray *songs=[self newWaveTracks:get(result,@"sequence")];
     BOOL unavailable=!result||(renew&&!newID.length)||str(get(result,@"unknownSession")).integerValue;
     if((unavailable||!songs.count)&&(result||!renew)&&!retry){
@@ -3471,6 +3716,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       return;
     }
     if(unavailable||!songs.count){
+      if(renew&&!self->waveID.length)self->servicePlayingRoom=nil;
       [self updateWave];
       NSString *note=refresh||advance?@"Нет новых рекомендаций":@"Не удалось запустить волну";
       double duration=itemSeconds(self->player);
@@ -3480,6 +3726,10 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       return;
     }
     if(renew){self->waveID=newID;self->waveSeeds=[seeds copy];}
+    NSString *batch=serviceReportID(get(result,@"batchId"));
+    if(self->servicePlayingRoom.length){NSMutableArray *tagged=[NSMutableArray new];for(NSUInteger i=0;i<songs.count;i++){id item=serviceMarkRoomTrack(songs[i]);if(item)[tagged addObject:item];}songs=tagged;}
+    else if(batch&&self->waveID.length){NSMutableArray *tagged=[NSMutableArray new];
+      for(NSUInteger i=0;i<songs.count;i++){NSMutableDictionary *item=[songs[i] mutableCopy];item[@"lunavoRadioSession"]=self->waveID;item[@"lunavoRadioBatch"]=batch;item[@"lunavoRadioContext"]=[seeds componentsJoinedByString:@","];[tagged addObject:item];}songs=tagged;}
     for(NSUInteger i=0;i<songs.count;i++)[self rememberWaveTrack:songs[i]];
     if(refresh||advance){
       NSMutableArray *next=[NSMutableArray new];
@@ -3504,7 +3754,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 }
 - (BOOL)isDisplayedRow:(UIButton *)button {
   if(button.superview.superview!=body || button.tag<0 || button.tag>=(NSInteger)displayedRows.count)return 0;
-  NSArray *live=page==Queue?queue:page==Likes?likes:page==Search?rows:page==Recordings?recordings:page==PlaylistSongs?playlistSongs:page==Recent?recent:nil;
+  NSArray *live=page==Queue?queue:page==Likes?likes:page==Search?rows:page==Recordings?recordings:page==PlaylistSongs?playlistSongs:nil;
   return button.tag<(NSInteger)live.count && displayedRows[button.tag]==live[button.tag];
 }
 - (void)removeQueueItem:(id)item at:(NSInteger)at {
@@ -3518,7 +3768,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSMutableArray *q=[queue mutableCopy]?:[NSMutableArray new];
   waveAdvance++;[self cancelWaveRequest];
   if(!track||index<0||index>=(NSInteger)q.count){
-    waveID=nil;queue=@[item];[self start:0];[self queueFeedback:@"Запускаем воспроизведение" item:item];return;
+    waveID=nil;servicePlayingRoom=nil;queue=@[item];[self start:0];[self queueFeedback:@"Запускаем воспроизведение" item:item];return;
   }
   [q insertObject:item atIndex:index+1];queue=q;[self draw];[self queueFeedback:@"Добавлено следующим" item:item];
 }
@@ -3537,7 +3787,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (void)openPlaylistSongs:(id)playlist {
   if(!uid.length||!playlist)return;
   activePlaylist=playlist;playlistSongs=nil;playlistOffset=0;playlistError=nil;playlistLoading=1;
-  NSInteger n=++playlistRequest,accountGeneration=authEpoch;queuePanel=0;[self notify:@""];[self go:PlaylistSongs];
+  NSInteger n=++playlistRequest,accountGeneration=authEpoch;queuePanel=0;[self serviceRefreshPlaylistCover];[self notify:@""];[self go:PlaylistSongs];
   [self menuLoadPlaylistTracks:playlist completion:^(NSArray *tracks,NSString *error){
     if(n!=self->playlistRequest||accountGeneration!=self->authEpoch)return;
     self->playlistLoading=0;self->playlistSongs=tracks;self->playlistError=error;
@@ -3560,8 +3810,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     if(!owner||owner->authEpoch!=accountGeneration){done(@"Аккаунт изменился");return;}[owner menuDeleteOwnPlaylist:list completion:done];};
   menu.onAction=^(NSInteger action,id payload){Player *owner=weak;
     if(owner&&owner->authEpoch==accountGeneration&&action==MenuOpenPlaylist)[owner openPlaylistSongs:payload];};
-  menu.modalPresentationStyle=UIModalPresentationPageSheet;UISheetPresentationController *sheet=menu.sheetPresentationController;
-  sheet.detents=@[[UISheetPresentationControllerDetent largeDetent]];sheet.prefersGrabberVisible=1;sheet.preferredCornerRadius=28;
+  prepareLunavoDialog(menu);
   [menu showList:MenuPlaylists];[self presentViewController:menu animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 - (void)dislikeCurrent { if(track)[self dislikeTrack:track]; }
@@ -3601,6 +3850,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     for(NSUInteger i=0;i<volumes.count;i++){NSArray *disc=arr(volumes[i]);for(NSUInteger j=0;j<disc.count;j++)[all addObject:disc[j]];}
     if(!self->searchParent){self->searchParent=self->rows?:[NSArray new];self->searchParentOffset=self->body.contentOffset.y;}
     self->body.contentOffset=(CGPoint){0,0};self->rows=[self tracks:all];
+    self->detailEntity=item;self->detailArtist=artist;
     self->detailName=str(get(item,artist?@"name":@"title"));if(!self->detailName.length)self->detailName=artist?@"Исполнитель":str(get(r,@"title"));if(!self->detailName.length)self->detailName=@"Альбом";
     self->detailFocusID=nil;NSInteger focusIndex=-1;
     if(focus.length){for(NSUInteger i=0;i<self->rows.count;i++)if([sid(self->rows[i]) isEqualToString:focus]){focusIndex=i;self->detailFocusID=focus;break;}}
@@ -3647,6 +3897,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       case MenuTrack:name=@"Перейти к треку";glyph=@"music.note";break;
       case MenuAlbum:name=@"Перейти к альбому";glyph=@"square.stack";break;
       case MenuArtist:name=@"Перейти к исполнителю";glyph=@"person";more=artistRefs.count!=1;payload=more?nil:artistRefs.firstObject;break;
+      case MenuSimilarTracks:if(servicePrivateRoomTrack(item))continue;name=@"Похожие треки";glyph=@"music.note.list";break;
+      case MenuSimilarArtists:if(servicePrivateRoomTrack(item))continue;name=@"Похожие исполнители";glyph=@"person.2";more=artistRefs.count!=1;payload=more?nil:artistRefs.firstObject;break;
+      case MenuDislikeArtist:if(servicePrivateRoomTrack(item))continue;name=artistRefs.count==1&&serviceArtistDisliked(artistDislikeModels,artistRefs.firstObject)?@"Рекомендовать исполнителя снова":@"Не рекомендовать исполнителя";glyph=@"hand.thumbsdown";more=artistRefs.count!=1;payload=more?nil:artistRefs.firstObject;break;
       default:continue;
     }
     [menuRows addObject:menuRow(e.action,e.group,glyph,name,note,selected,more,payload)];
@@ -3673,7 +3926,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       case MenuTrackWave:[owner startTrackWave:item];break;
       case MenuPlay:
         if(queued){if(rowIndex<(NSInteger)owner->queue.count&&owner->queue[rowIndex]==item)[owner start:rowIndex];}
-        else{owner->waveID=nil;owner->queue=@[item];[owner start:0];}break;
+        else{owner->waveID=nil;owner->servicePlayingRoom=nil;owner->queue=@[item];[owner start:0];}break;
       case MenuNext:[owner playNextItem:item];break;
       case MenuRemoveQueue:[owner removeQueueItem:item at:rowIndex];break;
       case MenuQueue:[owner openMenuQueue];break;
@@ -3686,11 +3939,12 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       case MenuTrack:[owner openMenuAlbum:item focus:1];break;
       case MenuAlbum:[owner openMenuAlbum:item focus:0];break;
       case MenuArtist:case MenuArtistItem:[owner openMusicDetails:payload artist:1 focus:nil];break;
+      case MenuSimilarTracks:if(!servicePrivateRoomTrack(item))[owner openSimilarCatalog:item artist:0];break;
+      case MenuSimilarArtists:if(!servicePrivateRoomTrack(item))[owner openSimilarCatalog:payload artist:1];break;
+      case MenuDislikeArtist:if(!servicePrivateRoomTrack(item))[owner serviceArtistDislike:payload];break;
     }
   };
-  menu.modalPresentationStyle=UIModalPresentationPageSheet;
-  UISheetPresentationController *sheet=menu.sheetPresentationController;
-  sheet.detents=@[[UISheetPresentationControllerDetent largeDetent]];sheet.prefersGrabberVisible=1;sheet.preferredCornerRadius=28;
+  prepareLunavoDialog(menu);
   [self presentViewController:menu animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 - (void)selectRow:(UIButton *)b {
@@ -3698,28 +3952,11 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (page == Search && (b.tag < 0 || b.tag >= (NSInteger)rows.count)) return;
   NSInteger kind = page == Search && !searchParent ? [self resultKind:rows[b.tag]] : 0;
   if(kind){[self openMusicDetails:rows[b.tag] artist:kind==1 focus:nil];return;}
-  if (page == Recent) {
-    if (b.tag < 0 || b.tag >= (NSInteger)recent.count)
-      return;
-    id entry = recent[b.tag];
-    if (player && [sid(entry) isEqualToString:sid(track)]) {
-      if (!wantsPlay)
-        [self toggle];
-      return;
-    }
-    queue = @[ entry ];
-    waveID = nil;
-    resumeID = sid(entry);
-    resumeSeconds = str(get(entry, @"savedAt")).doubleValue;
-    restoreEpoch = epoch + 1;
-    [self start:0];
-    return;
-  }
   NSArray *selected = page == Queue ? queue : page == Likes ? likes : page == Recordings ? recordings : page==PlaylistSongs?playlistSongs:rows;
   if (b.tag < 0 || b.tag >= (NSInteger)selected.count)
     return;
   if (page != Queue) {
-    waveID = nil;
+    waveID = nil;servicePlayingRoom=nil;
     if (page == Search && searchMode == 3 && !searchParent) {
       NSMutableArray *tracksOnly = [NSMutableArray new];
       NSInteger selectedIndex = -1;
@@ -3732,7 +3969,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       [self start:selectedIndex];
       return;
     }
-    queue = [selected copy];
+    queue = page==PlaylistSongs?servicePlaylistTracks(selected,activePlaylist):[selected copy];
   }
   [self start:b.tag];
 }
@@ -3747,102 +3984,22 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [likeActions addObject:item];
   if(!favoriteIDs && !readingLikes)[self loadLikes];else [self drainLikeActions];
 }
-- (NSString *)recentKey {
-  return F(@"recent.v1.%@", uid ?: @"device");
+// The retired local history keys contained only app-owned listen metadata.
+// Delete exactly the device/current authenticated account keys, not saved
+// recordings, their index, credentials, other users or unrelated preferences.
+- (void)removeRetiredHistoryForAccount:(NSString *)account {
+  NSArray *keys=serviceRetiredHistoryKeys(account);
+  for(NSUInteger i=0;i<keys.count;i++)[DEF removeObjectForKey:keys[i]];
 }
-- (NSArray *)historyEntries {
-  NSArray *items = [DEF arrayForKey:[self recentKey]];
-  NSMutableArray *out = [NSMutableArray new];
-  for (NSUInteger i = 0; i < items.count && out.count < 100; i++) {
-    id entry = items[i];
-    if (!sid(entry).length)
-      continue;
-    if (get(entry, @"local")) {
-      NSString *path=savedItemPath(entry);
-      if(!path)continue;
-      NSMutableDictionary *rebuilt=[entry mutableCopy];
-      rebuilt[@"local"]=path;entry=rebuilt;
-    } else if (!uid || ![self tracks:@[ entry ]].count)
-      continue;
-    [out addObject:entry];
-  }
-  return out;
-}
-- (void)checkpoint {
-  if (!player || !track || !playedCurrent || loading ||
-      (!uid && !get(track, @"local")))
-    return;
-  double t = seconds(player.currentTime),
-         d = itemSeconds(player);
-  if (!(t >= 0 && t < 86400))
-    return;
-  if (d > 0 && d - t < 1)
-    t = 0;
-  NSMutableArray *people = [NSMutableArray new];
-  NSArray *names = arr(get(track, @"artists"));
-  for (NSUInteger j = 0; j < names.count; j++)
-    [people addObject:@{@"name" : str(get(names[j], @"name"))}];
-  NSMutableDictionary *snapshot = [@{
-    @"id" : sid(track),
-    @"title" : str(get(track, @"title")),
-    @"artists" : people,
-    @"durationMs" : F(@"%.0f", d * 1000),
-    @"coverUri" : artSource(track),
-    @"updated" : F(@"%ld", (long)time(0)),
-    @"savedAt" : F(@"%.3f", t)
-  } mutableCopy];
-  if (get(track, @"local")&&get(track,@"savedFile")) {
-    snapshot[@"local"]=get(track,@"local");snapshot[@"savedFile"]=get(track,@"savedFile");
-    if(get(track,@"source"))snapshot[@"source"]=get(track,@"source");
-  }
-  NSMutableArray *out = [NSMutableArray new];
-  [out addObject:snapshot];
-  NSArray *entries = [DEF arrayForKey:[self recentKey]];
-  for (NSUInteger i = 0; i < entries.count && out.count < 100; i++)
-    if (![sid(entries[i]) isEqualToString:sid(track)])
-      [out addObject:entries[i]];
-  [DEF setObject:out forKey:[self recentKey]];
-  if (uid && get(track, @"local")) {
-    NSMutableArray *offline = [NSMutableArray new];
-    [offline addObject:snapshot];
-    NSArray *prior = [DEF arrayForKey:@"recent.v1.device"];
-    for (NSUInteger i = 0; i < prior.count && offline.count < 100; i++)
-      if (![sid(prior[i]) isEqualToString:sid(track)])
-        [offline addObject:prior[i]];
-    [DEF setObject:offline forKey:@"recent.v1.device"];
-  }
-}
-- (void)showRecent {
-  [self checkpoint];
-  recent = [self historyEntries];
-  [self go:Recent];
-}
-- (void)restoreRecent {
-  if (player || loading || (track && !get(track, @"local")))
-    return;
-  id saved = [self historyEntries].firstObject;
-  if (!saved)
-    return;
-  [imageTask cancel];[self resetHighResCover];
-  track = saved;
-  UIImage *restored=[imageCache objectForKey:artURL(track,@"400x400")]?:[imageCache objectForKey:artURL(track,@"100x100")];
-  if(!restored){if(backdropCover)[self beginThemeChange];backdropCover=nil;coverSeed=0;}
-  [self updateCoverImage:restored];
-  queue = @[ saved ];
-  index = 0;
-  wantsPlay = 0;
-  resumeID = sid(saved);
-  resumeSeconds = str(get(saved, @"savedAt")).doubleValue;
-  lyricState=LyricIdle;
-}
+- (void)showCloudHistory {if(uid.length)[self serviceOpenSection:ServiceHistory];else [self login];}
 - (void)start:(NSInteger)i { [self start:i autoplay:!audioInterruption.retryPending]; }
 - (void)start:(NSInteger)i autoplay:(BOOL)autoplay {
   if (i < 0 || i >= (NSInteger)queue.count)
     return;
+  [self finishListening:ListeningOther];
   audioInterruptionCancelResume(&audioInterruption);unexpectedlyPausedAt=0;
   [self cancelCardMotion];[self prepareMiniSlide];
   [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVPlayerItemDidPlayToEndTimeNotification" object:nil];
-  [self checkpoint];
   playedCurrent = 0;
   [self cancelWaveRequest];
   s3Waiting=0;
@@ -3865,7 +4022,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   mixReady = 0;
   visualDirection=i<index?-1:1;
   index = i;
-  track = queue[i];
+  track = queue[i];privateRoomTrack=servicePrivateRoomTrack(track)||(servicePlayingRoom.length&&waveID.length);listeningPlaybackOwner=authEpoch;
   if(waveID.length)[self rememberWaveTrack:track];
   if (restoreEpoch != epoch + 1 || ![resumeID isEqualToString:sid(track)]) {
     resumeSeconds = 0;
@@ -4039,10 +4196,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
              name:@"AVPlayerItemDidPlayToEndTimeNotification"
            object:player.currentItem];
   if (restoreEpoch == epoch && resumeSeconds > 0) {
-    CMTime zero = {0, 1000, 1, 0};
-    [player seekToTime:(CMTime){(long long)(resumeSeconds * 1000), 1000, 1, 0}
-        toleranceBefore:zero
-         toleranceAfter:zero];
+    [self seekListening:(CMTime){(long long)(resumeSeconds * 1000), 1000, 1, 0} exact:1];
     resumeSeconds = 0;
     restoreEpoch = 0;
   }
@@ -4078,6 +4232,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [[NSOperationQueue mainQueue] addOperationWithBlock:^{
     if (!self->wantsPlay || note.object != self->player.currentItem)
       return;
+    [self finishListening:ListeningNatural];
     if ([self playbackRepeatMode]==RepeatOne)
       [self start:self->index];
     else
@@ -4088,23 +4243,24 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   BOOL autoplay=!audioInterruption.active&&!audioInterruption.retryPending;
   audioInterruptionCancelResume(&audioInterruption);
   if (index + 1 < (NSInteger)queue.count) {
+    [self finishListening:ListeningSkip];
     [self start:index+1 autoplay:autoplay];
     return;
   }
   if (waveID.length) {
-    if(waveRequest)return;
-    [self rememberWaveTrack:track];
+    if(waveRequest||wavePreparing)return;
+    if(!privateRoomTrack||servicePlayingRoom.length)[self rememberWaveTrack:track];
     [self loadWaveBatch:waveSeeds?:@[@"user:onyourwave"] refresh:0 advance:1 renew:0 retry:0 autoplay:autoplay];
     return;
   }
   if(repeatAtEnd([self playbackRepeatMode],0,queue.count)){[self start:0 autoplay:autoplay];return;}
-  [player pause];
+  [self finishListening:ListeningSkip];[player pause];
   wantsPlay = 0;
   [self notify:@"Конец очереди"];
   [self draw];
 }
 - (void)prev {
-  [self start:index > 0 ? index - 1 : 0];
+  [self finishListening:ListeningBack];[self start:index > 0 ? index - 1 : 0];
 }
 - (void)shuffle {
   if (queue.count < 2)
@@ -4112,7 +4268,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   NSUInteger next = arc4random_uniform((unsigned)queue.count - 1);
   if (next >= (NSUInteger)index)
     next++;
-  [self start:next];
+  [self finishListening:ListeningSkip];[self start:next];
 }
 - (TrackRepeatMode)playbackRepeatMode {
   return effectiveTrackRepeat(currentRepeatMode(),waveID.length>0);
@@ -4167,7 +4323,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 }
 - (void)pausePlayback:(NSString *)note cancelResume:(BOOL)cancel {
   if(cancel)audioInterruptionCancelResume(&audioInterruption);
-  [self checkpoint];wantsPlay=0;unexpectedlyPausedAt=0;waveAdvance++;[self cancelWaveRequest];
+  [self flushListening];wantsPlay=0;unexpectedlyPausedAt=0;waveAdvance++;[self cancelWaveRequest];
   [player pause];[self finishFade];blending=0;visualMeterEnabled=0;
   if(note&&track)[self notify:note];
   [self syncPlaybackControls];
@@ -4188,7 +4344,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [self finishFade];[self cancelWaveRequest];
   if(player&&itemSeconds(player)>0&&seconds(player.currentTime)>=itemSeconds(player)-.05){
     if(waveID.length){[self next];return;}
-    [player seekToTime:(CMTime){0,1000,1,0}];
+    [self seekListening:(CMTime){0,1000,1,0} exact:1];
   }
   if(player&&!activated&&![self activatePlaybackSession]){
     [self pausePlayback:@"Звук временно недоступен. Нажмите «Воспроизвести» позже." cancelResume:1];return;
@@ -4230,7 +4386,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
 - (void)resetAudioAfterMediaServices {
   double saved=player?seconds(player.currentTime):resumeSeconds;
   audioInterruptionClear(&audioInterruption);interruptionPreviousMessage=nil;
-  [self pausePlayback:nil cancelResume:1];
+  [self pausePlayback:nil cancelResume:1];[self finishListening:ListeningOther];
   ++epoch;++lyricGeneration;[streamTask cancel];streamTask=nil;[lyricsTask cancel];lyricsTask=nil;
   [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVPlayerItemDidPlayToEndTimeNotification" object:nil];
   pendingEQ=nil;pendingURL=nil;player=outgoing=nil;mixReady=0;mixURL=nil;loading=0;
@@ -4253,7 +4409,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   // Remove the old attenuation only after an explicit acknowledgement and silence.
   // Pending preparation may finish, but wantsPlay=false prevents automatic resume.
   audioInterruptionCancelResume(&audioInterruption);
-  [self checkpoint];wantsPlay=0;waveAdvance++;[self cancelWaveRequest];
+  [self flushListening];wantsPlay=0;waveAdvance++;[self cancelWaveRequest];
   [player pause];[self finishFade];
   legacyVolumeGain=1;player.volume=1;
   [DEF setBool:1 forKey:@"volume.system.v1"];
@@ -4263,13 +4419,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if(!systemVolumeNoticeRequired(legacyVolumeGain,volumeNoticePresented)||
       width<100||self.presentedViewController||[UIApplication sharedApplication].applicationState!=0)return;
   volumeNoticePresented=1;
-  UIAlertController *notice=[UIAlertController alertControllerWithTitle:@"Громкость теперь системная"
-    message:F(@"Старый уровень Lunavo: %.0f%%. Воспроизведение останется на паузе. Убавьте звук iPhone перед следующим воспроизведением.",legacyVolumeGain*100)
-    preferredStyle:UIAlertControllerStyleAlert];
   __weak Player *weak=self;
-  [notice addAction:[UIAlertAction actionWithTitle:@"Понятно" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-    [weak acknowledgeSystemVolume];
-  }]];
+  LunavoDialog *notice=makeDialog(@"Громкость теперь системная",F(@"Старый уровень Lunavo: %.0f%%. Воспроизведение останется на паузе. Убавьте звук iPhone перед следующим воспроизведением.",legacyVolumeGain*100),@[@"Понятно"],0,-1,0,^(NSInteger i,NSString *text){[weak acknowledgeSystemVolume];});
   [self presentViewController:notice animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 - (void)displayPosition {
@@ -4305,10 +4456,11 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
     manualTail = duration - pos <= fadeLength + 1;
     if (pos > duration - 0.8)
       pos = duration > 0.8 ? duration - 0.8 : 0;
-    [player seekToTime:(CMTime){(long long)(pos * 1000), 1000, 1, 0}];
+    [self seekListening:(CMTime){(long long)(pos * 1000), 1000, 1, 0} exact:0];
   }
 }
 - (void)tick {
+  [self refreshCloudHistory];
   if(eqRedrawPending&&page==Prefs)[self draw];
   [self syncVisualClock];
   if(queueToastTitle.length&&CACurrentMediaTime()>=queueToastDeadline){
@@ -4330,8 +4482,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   if (waiting)
     [self poll];
   if (!player)return;
-  if(audioInterruption.active){[self displayPosition];return;}
-  if(audioUnexpectedPause(&unexpectedlyPausedAt,wantsPlay&&!(waveID.length&&waveRequest),player.currentItem.status==1,
+  if(audioInterruption.active){listeningDiscontinuity(&listeningClock);[self displayPosition];return;}
+  if(audioUnexpectedPause(&unexpectedlyPausedAt,wantsPlay&&!(waveID.length&&(waveRequest||wavePreparing)),player.currentItem.status==1,
       player.timeControlStatus==AVPlayerTimeControlStatusPaused,CACurrentMediaTime())){
     [self pausePlayback:@"На паузе" cancelResume:1];return;
   }
@@ -4383,7 +4535,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
       [self original];
       return;
     }
-    [self finishFade];
+    [self finishListening:ListeningOther];[self finishFade];
     [self notify:@"Ошибка воспроизведения"];
     [player pause];
     player = nil;
@@ -4395,6 +4547,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   }
   double t = seconds(player.currentTime),
          d = itemSeconds(player);
+  [self observeListening:0];
   if (outgoing) {
     double remain =
         itemSeconds(outgoing) - seconds(outgoing.currentTime);
@@ -4410,6 +4563,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   } else if (!s3Playback && fadeLength > 0 && [self playingRate]>0 && !manualTail &&
              [self playbackRepeatMode]!=RepeatOne && d > fadeLength * 2 && t > 0 &&
              d - t <= fadeLength && index + 1 < (NSInteger)queue.count) {
+    // Automatic crossfade is a natural transition, not a user skip. Report measured time only.
+    [self finishListening:ListeningNatural];
     outgoing = player;
     blending = 1;
     [self start:index + 1];
@@ -4417,10 +4572,8 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   }
   if ([self playingRate]>0 && t >= 0.25 && !playedCurrent) {
     playedCurrent = 1;
-    [self checkpoint];
   }
   if(d>0&&(remoteSecond!=(NSInteger)t||remoteRate!=[self playingRate])){
-    if([self playingRate]>0&&(NSInteger)t%3==0)[self checkpoint];
     [self publishPlaybackInfo];
   }
   if (progress || ribbon)
@@ -4473,10 +4626,7 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   remoteSecond = -1;
   followAt = scrollTime = 0;
   followAgain = 1;
-  CMTime zero = {0, 1000, 1, 0};
-  [player seekToTime:(CMTime){(long long)(target * 1000 + 0.5), 1000, 1, 0}
-      toleranceBefore:zero
-       toleranceAfter:zero];
+  [self seekListening:(CMTime){(long long)(target * 1000 + 0.5), 1000, 1, 0} exact:1];
 }
 - (void)paintWords:(NSInteger)i time:(double)t {
   if(i<0||!times.count||i>=(NSInteger)lyricViews.count)return;
@@ -4925,12 +5075,9 @@ static const int eqCurves[][10] = {LUNAVO_BALANCED_BASS,
   [(Player *)self.window.rootViewController maybeShowSystemVolumeNotice];
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
+  [(Player *)self.window.rootViewController pauseCloudHistory];
   [(Player *)self.window.rootViewController pauseUpdateCheck];
   [(Player *)self.window.rootViewController pauseCatalog];
-  [(Player *)self.window.rootViewController checkpoint];
-}
-- (void)sceneDidEnterBackground:(UIScene *)scene {
-  [(Player *)self.window.rootViewController checkpoint];
 }
 - (void)scene:(UIScene *)scene
     willConnectToSession:(UISceneSession *)s

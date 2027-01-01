@@ -64,4 +64,38 @@ class UiSafetyTest {
         assertTrue(waveLayout(360f,1f).orbit)
         assertFalse(waveLayout(360f,1.25f).orbit)
     }
+
+    @Test fun longDetailHeadingsPreserveBackActionAndDropDecorativeMarkInCompactMode() {
+        for (width in listOf(224f, 280f, 320f)) for (scale in listOf(1f, 1.3f, 2f)) {
+            val layout = detailTitleLayout(width,scale)
+            assertFalse(layout.showMark)
+            assertEquals(3,layout.lines)
+            assertEquals(22,layout.fontSp)
+            // Back button has 48dp; keep at least half the split-screen width for the actual heading.
+            assertTrue(width - 36f - 48f - 12f >= width * .5f)
+        }
+        assertFalse(detailTitleLayout(400f,2f).showMark)
+        assertTrue(detailTitleLayout(400f,1f).showMark)
+        assertEquals(2,detailTitleLayout(400f,1f).lines)
+    }
+}
+
+class ProductDialogAndHistoryTest {
+    @Test fun panelFitsSafeViewportAcrossSizes() {
+        for (width in listOf(240f,320f,375f,627f,1150f)) for (height in listOf(220f,296f,700f)) {
+            val result = productDialogSize(width,height)
+            assertTrue(result.width <= 460 && width-result.width >= 24f)
+            assertEquals(height - 24, result.maxHeight, .01f)
+            assertEquals(if (width < 320 || height < 260) 12f else 20f, result.padding,.01f)
+        }
+    }
+
+    @Test fun prependingEvenTheSameTrackPreservesExistingVisibleKeysAndDuplicates() {
+        val old = listOf("7:1","8:1","7:1","7:2")
+        val fresh = listOf("7:1","4:5") + old
+        val oldKeys = historyRowKeys(old)
+        val newKeys = historyRowKeys(fresh)
+        assertEquals(oldKeys, newKeys.drop(2))
+        assertEquals(newKeys.size, newKeys.toSet().size)
+    }
 }

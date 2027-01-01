@@ -189,6 +189,16 @@ private fun Results(
         player.play(result.tracks, it, PlayContext.Search)
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom)) {
+        val emptyCategory = when (filter) {
+            TRACKS -> if (tracks.isEmpty()) "Треки не найдены" else null
+            ALBUMS -> if (albums.isEmpty()) "Альбомы не найдены" else null
+            ARTISTS -> if (artists.isEmpty()) "Исполнители не найдены" else null
+            else -> null
+        }
+        if (emptyCategory != null) item(key = "empty-filter") {
+            EmptyState("search", emptyCategory, Modifier.fillMaxWidth().padding(top = 12.dp),
+                actionText = "Все результаты", onAction = { onFilter(ALL) })
+        }
         val best = result.best
         if (all && best != null) {
             item(key = "best") {

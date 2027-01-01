@@ -48,6 +48,10 @@ jobs:
       - run: clang -Wall -Werror -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO ios/test_cover_decode.m -o /tmp/lunavo-cover && /tmp/lunavo-cover
       - run: node ios/material/test_theme.cjs
       - run: python3 ios/test_private_compile.py
+      - name: Validate listening clock, source, history readback and room contracts
+        run: clang -std=c99 -Wall -Wextra -Werror -O2 ios/test_listening.c -o /tmp/lunavo-listening && /tmp/lunavo-listening
+      - name: Validate account-scoped metadata and listening contracts with native Foundation
+        run: clang -Wall -Werror -fobjc-arc -framework Foundation ios/test_music_services.m -o /tmp/lunavo-music-services && /tmp/lunavo-music-services
       - name: Build smoke-test IPA with inert configuration
         env:
           LUNAVO_YM_CLIENT_ID: fixture1
@@ -75,12 +79,50 @@ jobs:
           cp target/sim/Payload/Lunavo.app/* "$app/"
           plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneSimulator "$app/Info.plist"
           python3 ios/private_compile.py xcrun --sdk iphonesimulator clang -target "$(uname -m)-apple-ios15.0-simulator" -DWITH_APPLE_SDK -fobjc-arc -fblocks -DLUNAVO_CI_OFFLINE ios/main.m -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework AVFoundation -framework Security -framework CoreFoundation -framework MediaPlayer -framework MediaToolbox -framework JavaScriptCore -framework ImageIO -o "$app/Lunavo"
+          # Isolated fixtures, only in the simulator bundle. No account or network.
+          python3 - "$app" <<'PY'
+          import sys, wave
+          from pathlib import Path
+          with wave.open(str(Path(sys.argv[1])/"LunavoPreviewSilence.wav"),"wb") as w:
+              w.setparams((1,1,8000,0,"NONE","not compressed"))
+              w.writeframes(b"\x80"*(228*8000))
+          PY
+          cp assets/Icon180.png "$app/PreviewCover.png"
           codesign --force --sign - "$app"
           xcrun simctl install "$device" "$app"
-          pid=$(xcrun simctl launch "$device" com.vsevolodezz.lunavo | awk '{print $NF}')
-          sleep 8
-          xcrun simctl io "$device" screenshot target/launch.png
-          kill -0 "$pid"
+          mkdir -p target/qa
+          qa_data=$(xcrun simctl get_app_container "$device" com.vsevolodezz.lunavo data)
+          room_proof="$qa_data/tmp/lunavo-preview-room-scene.txt"
+          library_proof="$qa_data/tmp/lunavo-preview-library-audit.txt"
+          for scene in Now Lyrics LyricsEarly LyricsPlain Profile Rooms RoomDetail; do
+            xcrun simctl terminate "$device" com.vsevolodezz.lunavo >/dev/null 2>&1 || true
+            rm -f "$room_proof" "$library_proof"
+            pid=$(xcrun simctl launch "$device" com.vsevolodezz.lunavo "-LunavoPreview$scene" | awk '{print $NF}')
+            [[ "$pid" =~ ^[0-9]+$ ]]
+            sleep 3
+            if [[ "$scene" == Rooms || "$scene" == RoomDetail ]]; then
+              for attempt in {1..20}; do
+                kill -0 "$pid"
+                [[ -f "$room_proof" && "$(cat "$room_proof")" == "$scene" ]] && break
+                sleep 2
+              done
+              test "$(cat "$room_proof")" = "$scene"
+              cp "$room_proof" "target/qa/$scene-proof.txt"
+              if [[ "$scene" == RoomDetail ]]; then
+                test "$(cat "$library_proof")" = "cloud-history saved-files ordinary-playlists scoped-migration"
+                cp "$library_proof" target/qa/LibraryAudit-proof.txt
+                cp "$qa_data/tmp/DialogProof-Compact.png" "$qa_data/tmp/DialogProof-Phone.png" target/qa/
+              fi
+            fi
+            kill -0 "$pid"
+            xcrun simctl io "$device" screenshot "target/qa/$scene.png"
+          done
+          git rev-parse HEAD > target/qa/SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lunavo-iphone-qa
+          path: target/qa
+          if-no-files-found: error
       - name: Build sideload IPA for distribution
         if: github.event_name == 'workflow_dispatch'
         env:

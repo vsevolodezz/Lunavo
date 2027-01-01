@@ -62,13 +62,14 @@ import kotlin.math.sin
  * than competing with the play button; all existing server-provided choices remain available. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun WaveScreen(wave: Wave, player: PlayerConnection, playerState: PlayerState, contentPadding: PaddingValues) {
+fun WaveScreen(wave: Wave, player: PlayerConnection, playerState: PlayerState, contentPadding: PaddingValues, onRooms: () -> Unit) {
     val groups by wave.groups.collectAsStateWithLifecycle()
     val selection by wave.selection.collectAsStateWithLifecycle()
     val loading by wave.loading.collectAsStateWithLifecycle()
     val error by wave.error.collectAsStateWithLifecycle()
     val colors = MaterialTheme.colorScheme
-    val active = playerState.wave
+    // A private room is not the personal wave; its controls must not alter room playback.
+    val active = playerState.wave && !playerState.privateWave
     val playing = active && playerState.playing
     var expanded by rememberSaveable { mutableStateOf("") }
     val group = groups.firstOrNull { it.key == expanded }
@@ -122,6 +123,7 @@ fun WaveScreen(wave: Wave, player: PlayerConnection, playerState: PlayerState, c
             else -> "Бесконечный поток под ваш вкус"
         }, color = if (error.isEmpty()) colors.onSurfaceVariant else colors.error, textAlign = TextAlign.Center,
             style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        FilledTonalButton(onClick = onRooms) { Text("Совместная волна") }
         if (group != null) {
             Text(group.title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             PillChoices(group.items.map { it.seed to it.label }, selection[group.key].orEmpty(),

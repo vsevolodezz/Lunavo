@@ -91,51 +91,226 @@ fn cell(ui: &mut Ui, id: &'static str, rect: Rect) -> Ui {
     child
 }
 
+// Reserve measured, logical metadata rows. The title/artist label and the
+// optional source/album row do not inherit menu or button minimum heights.
+struct FocusMetaRows {
+    title: Rect,
+    artist: Rect,
+    detail: Option<Rect>,
+    title_font: FontId,
+    artist_font: FontId,
+    badge_font: FontId,
+    album_font: FontId,
+    scale: f32,
+}
+
+impl FocusMetaRows {
+    fn new(ui: &Ui, bounds: Rect, scale: f32, detail: bool) -> Self {
+        let h = bounds.height() / scale;
+        let title_size = if h >= 105. { 38. } else if h >= 74. { 26. } else { 19. };
+        let artist_size = if h >= 105. { 24. } else if h >= 74. { 18. } else { 15. };
+        let detail = detail && h >= 74.;
+        let mut s = scale;
+        let measure = |font: &FontId| ui.painter().layout_no_wrap("AgЙ".into(), font.clone(), Color32::WHITE).size().y;
+        // Real font metrics differ on Windows, macOS and high-DPI displays.
+        // Leave one logical point for pixel rounding, including the pill's inset.
+        loop {
+            let title_font = dock_font(title_size * s, true);
+            let artist_font = dock_font(artist_size * s, false);
+            let badge_font = dock_font(12. * s, false);
+            let album_font = dock_font(13. * s, false);
+            let title_h = measure(&title_font);
+            let artist_h = measure(&artist_font);
+            let detail_h = (measure(&badge_font) + 6. * s).max(measure(&album_font));
+            let gap = 3. * s;
+            let height = title_h + gap + artist_h + if detail { gap + detail_h } else { 0. };
+            if height <= bounds.height() - 0.5 || s <= 0.20 {
+                let row = |top, height| Rect::from_min_size(pos2(bounds.left(), top), vec2(bounds.width(), height));
+                let title = row(bounds.top(), title_h);
+                let artist = row(title.bottom() + gap, artist_h);
+                let detail = detail.then(|| row(artist.bottom() + gap, detail_h));
+                return Self {title, artist, detail, title_font, artist_font, badge_font, album_font, scale: s};
+            }
+            s *= ((bounds.height()-0.5).max(0.5) / height).clamp(0.4,0.98);
+        }
+    }
+}
+
+enum FocusMetaAction { Artist(String), Album(String) }
+
+// Paint exactly one single-line galley and one hit target. Label::truncate
+// already installs an implicit tooltip, so using both it and on_hover_text
+// was the source of the owner's duplicate stacked title tooltip.
+fn meta_line(ui: &Ui, id: Id, rect: Rect, text: &str, font: FontId, ink: Color32, sense: Sense) -> (Response, bool) {
+    let mut job = text::LayoutJob::simple(text.to_owned(), font, ink, rect.width().max(0.));
+    job.break_on_newline = false;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let hit = Rect::from_min_size(rect.min, vec2((galley.size().x + 2.).min(rect.width()), rect.height()));
+    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(pos2(rect.left(), rect.center().y-galley.size().y/2.), galley, ink);
+    let response = ui.interact(hit, id, sense);
+    response.widget_info(|| WidgetInfo::labeled(if sense.interactive() { WidgetType::Button } else { WidgetType::Label }, true, text));
+    (response, elided)
+}
+
+fn meta_tooltip(ui: &Ui, response: &Response, bounds: Rect, hint: &str) {
+    if !response.hovered() || hint.is_empty() { return; }
+    let screen = response.ctx.screen_rect();
+    let width = ui.spacing().tooltip_width.min((screen.width()-24.).max(60.));
+    let needed = ui.painter().layout(hint.to_owned(), TextStyle::Body.resolve(ui.style()), Color32::WHITE, width).size().y
+        + Frame::popup(ui.style()).total_margin().sum().y + 10.;
+    // Keep the actual hit rect and hover flags. Anchor the one tooltip
+    // above the entire metadata block where it fits, otherwise below it.
+    // The existing egui screen constraint supplies side placement.
+    let mut anchor = response.clone();
+    anchor.rect = bounds;
+    if bounds.top()-screen.top() >= needed {
+        anchor.rect.max.y = screen.bottom();
+    }
+    anchor.on_hover_ui(|ui| {ui.set_max_width(width);ui.label(hint);});
+}
+
+fn focus_artist_popup(ui: &mut Ui, response: &Response, bounds: Rect, track: &TrackItem, qa: bool) -> Option<String> {
+    let popup_id = response.id.with("focus-artists");
+    if response.clicked() {
+        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+    }
+    if !ui.memory(|mem| mem.is_popup_open(popup_id)) { return None; }
+
+    let screen = ui.ctx().screen_rect();
+    let font = dock_font(15.5, false);
+    let widest = track.artist_refs.iter().map(|a| ui.painter().layout_no_wrap(a.name.clone(), font.clone(), Color32::WHITE).size().x).fold(0., f32::max);
+    let width = (widest + 44.).clamp(184., 320.).min((screen.width()-12.).max(60.));
+    let row_height = 36.;
+    let spacing = 5.;
+    let body = track.artist_refs.len().min(7) as f32 * (row_height + spacing);
+    let above = bounds.top() - screen.top() - 8.;
+    let below = screen.bottom() - bounds.bottom() - 8.;
+    let place_above = above >= body+24. || above > below;
+    let available = (if place_above { above } else { below }).max(48.);
+    let x = response.rect.left().clamp(screen.left()+5., (screen.right()-width-5.).max(screen.left()+5.));
+    let y = if place_above { bounds.top()-6. } else { bounds.bottom()+6. };
+    // Use egui's existing popup and dismissal logic, with an anchor located
+    // outside the title/artist/replacement/album block.
+    let mut anchor = response.clone();
+    anchor.rect = Rect::from_min_size(pos2(x,y), vec2(width,0.));
+    ui.scope(|ui| {
+        ui.spacing_mut().menu_margin=Margin::same(10);
+        ui.visuals_mut().menu_corner_radius=CornerRadius::same(14);
+        popup::popup_above_or_below_widget(ui, popup_id, &anchor,
+            if place_above {AboveOrBelow::Above} else {AboveOrBelow::Below},
+            popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.spacing_mut().item_spacing=vec2(4.,spacing);
+                ui.spacing_mut().button_padding=vec2(10.,6.);
+                ui.set_max_width((width-20.).max(40.));
+                let mut selected=None;
+                ScrollArea::vertical().id_salt("focus-artist-items")
+                    .max_height((available-24.).min(body).max(36.)).auto_shrink([false,true]).show(ui,|ui|{
+                        for (i,artist) in track.artist_refs.iter().enumerate() {
+                            let btn=Button::new(RichText::new(&artist.name).font(font.clone()))
+                                .truncate().corner_radius(10).min_size(vec2(ui.available_width(),row_height));
+                            let row=ui.add(btn);
+                            if qa {ui.ctx().data_mut(|d|d.insert_temp(Id::new(("focus-meta-artist-item",i)),row.rect));}
+                            if row.clicked() { selected=Some(artist.id.clone()); }
+                        }
+                    });
+                if selected.is_some() {ui.memory_mut(|mem|mem.close_popup());}
+                selected
+            }).flatten()
+    }).inner
+}
+
+fn render_focus_meta(ui: &mut Ui, now: &PlayerSnapshot, p: Palette, scale: f32, qa: bool) -> Option<FocusMetaAction> {
+    let t = now.track.as_ref()?;
+    let bounds=ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if !bounds.is_positive() {return None;}
+    let replaced=now.codec=="S3"&&!now.buffering&&now.error_text.is_empty();
+    let codec=(!now.codec.is_empty()&&now.codec!="S3").then_some(now.codec.as_str());
+    let album=(!t.album.is_empty()&&!t.album_id.is_empty()).then_some(t.album.as_str());
+    let rows=FocusMetaRows::new(ui,bounds,scale,replaced||codec.is_some()||album.is_some());
+    let id=ui.id().with("focus-metadata");
+    let ink=readable(p.ink,p.bg);
+    let muted=readable(p.muted,p.bg);
+    let (title, title_elided)=meta_line(ui,id.with("title"),rows.title,&t.title,rows.title_font.clone(),ink,Sense::hover());
+    let artist_sense=if t.artist_refs.is_empty(){Sense::hover()}else{Sense::click()};
+    let (artist, artist_elided)=meta_line(ui,id.with("artists"),rows.artist,&t.artists,rows.artist_font.clone(),muted,artist_sense);
+    if qa {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new("focus-meta-title-anchor"),title.rect.center());
+            d.insert_temp(Id::new("focus-meta-artist-anchor"),artist.rect.center());
+        });
+    }
+    let popup_open=ui.memory(|mem|mem.is_popup_open(artist.id.with("focus-artists")));
+    if !popup_open && title_elided {meta_tooltip(ui,&title,bounds,&t.title);}
+    if !popup_open && artist_elided {meta_tooltip(ui,&artist,bounds,&t.artists);}
+
+    // Paint the pill inside a measured third row, without a nested Frame or
+    // horizontal layout that can allocate an extra min-height underneath it.
+    if let Some(detail)=rows.detail {
+        let s=rows.scale;
+        let mut x=detail.left();
+        if replaced {
+            let fill=p.bg.lerp_to_gamma(p.accent,0.16);
+            let text=ui.painter().layout_no_wrap("Заменено".into(),rows.badge_font.clone(),readable(p.accent,fill));
+            let size=vec2((text.size().x+18.*s).min(detail.width()),(text.size().y+6.*s).min(detail.height()));
+            let badge=Rect::from_center_size(pos2(x+size.x/2.,detail.center().y),size);
+            ui.painter().with_clip_rect(detail.intersect(ui.clip_rect())).rect_filled(badge,(badge.height()/2.).round() as u8,fill);
+            let label=ui.painter().with_clip_rect(badge.intersect(ui.clip_rect()));
+            label.galley(badge.center()-text.size()/2.,text,readable(p.accent,fill));
+            let r=ui.interact(badge,id.with("replacement"),Sense::hover());
+            r.widget_info(||WidgetInfo::labeled(WidgetType::Label,true,REPLACEMENT_TOOLTIP));
+            if !popup_open {r.on_hover_text(REPLACEMENT_TOOLTIP);}
+            if qa {ui.ctx().data_mut(|d|d.insert_temp(Id::new("focus-meta-badge-rect"),badge));}
+            x=badge.right()+6.*s;
+        } else if let Some(codec)=codec {
+            let label=ui.painter().layout_no_wrap(codec.to_owned(),rows.badge_font.clone(),muted);
+            let width=label.size().x.min(detail.width());
+            let rect=Rect::from_min_max(pos2(x,detail.top()),pos2(x+width,detail.bottom()));
+            meta_line(ui,id.with("codec"),rect,codec,rows.badge_font.clone(),muted,Sense::hover());
+            x+=width+5.*s;
+            if album.is_some()&&x<detail.right(){
+                let separator=ui.painter().layout_no_wrap("·".into(),rows.album_font.clone(),muted);
+                let width=separator.size().x;
+                let rect=Rect::from_min_max(pos2(x,detail.top()),pos2((x+width).min(detail.right()),detail.bottom()));
+                meta_line(ui,id.with("codec-dot"),rect,"·",rows.album_font.clone(),muted,Sense::hover());
+                x+=width+5.*s;
+            }
+        }
+        if let Some(album)=album.filter(|_|x<detail.right()) {
+            let rect=Rect::from_min_max(pos2(x,detail.top()),detail.max);
+            let (response, truncated)=meta_line(ui,id.with("album"),rect,album,rows.album_font.clone(),muted,Sense::click());
+            if qa {ui.ctx().data_mut(|d|d.insert_temp(Id::new("focus-meta-album-anchor"),response.rect.center()));}
+            if !popup_open {
+                let hint=if truncated {format!("{album}\nОткрыть альбом")} else {"Открыть альбом".into()};
+                meta_tooltip(ui,&response,bounds,&hint);
+            }
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                ui.memory_mut(|mem|mem.close_popup());
+                return Some(FocusMetaAction::Album(t.album_id.clone()));
+            }
+        }
+    }
+    if t.artist_refs.len()>1 {
+        let artist=artist.on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(selected)=focus_artist_popup(ui,&artist,bounds,t,qa) {
+            return Some(FocusMetaAction::Artist(selected));
+        }
+    } else if let Some(a)=t.artist_refs.first() {
+        if artist.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            return Some(FocusMetaAction::Artist(a.id.clone()));
+        }
+    }
+    None
+}
+
 impl App {
     fn focus_meta(&mut self, ui: &mut Ui, now: &PlayerSnapshot, scale: f32) {
-        let Some(t) = &now.track else { return };
-        let h = ui.available_height() / scale;
-        let title_size = (if h >= 105. { 38. } else if h >= 74. { 26. } else { 19. }) * scale;
-        let artist_size = (if h >= 105. { 24. } else if h >= 74. { 18. } else { 15. }) * scale;
-        let ink = readable(self.p.ink, self.p.bg);
-        let muted = readable(self.p.muted, self.p.bg);
-        ui.spacing_mut().item_spacing.y = 3. * scale;
-        ui.add(Label::new(RichText::new(&t.title).font(dock_font(title_size, true)).color(ink)).truncate())
-            .on_hover_text(&t.title);
-        let text = RichText::new(&t.artists).font(dock_font(artist_size, false)).color(muted);
-        if t.artist_refs.len() > 1 {
-            menu::menu_custom_button(ui, Button::new(text).frame(false).truncate(), |ui| {
-                for a in &t.artist_refs {
-                    if ui.button(&a.name).clicked() { self.artist(a.id.clone()); ui.close_menu(); }
-                }
-            }).response.on_hover_text(&t.artists);
-        } else if let Some(a) = t.artist_refs.first() {
-            if ui.add(Label::new(text).truncate().sense(Sense::click())).on_hover_text(&t.artists).clicked() {
-                self.artist(a.id.clone());
-            }
-        } else { ui.add(Label::new(text).truncate()).on_hover_text(&t.artists); }
-        if h >= 74. {
-            ui.add_space(3. * scale);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5. * scale;
-                if now.codec == "S3" && !now.buffering && now.error_text.is_empty() {
-                    let fill = self.p.bg.lerp_to_gamma(self.p.accent, 0.16);
-                    Frame::new().fill(fill).corner_radius((12. * scale) as u8).inner_margin(Margin::symmetric((9. * scale) as i8, (3. * scale) as i8))
-                        .show(ui, |ui| { ui.label(RichText::new("Заменено").font(dock_font(12. * scale, false)).color(readable(self.p.accent, fill))); })
-                        .response.on_hover_text(REPLACEMENT_TOOLTIP);
-                } else if !now.codec.is_empty() && now.codec != "S3" {
-                    ui.label(RichText::new(&now.codec).size(12. * scale).color(muted));
-                    if !t.album.is_empty() && !t.album_id.is_empty() {
-                        ui.label(RichText::new("·").size(13. * scale).color(muted));
-                    }
-                }
-                if !t.album.is_empty() && !t.album_id.is_empty() {
-                    if ui.add(Label::new(RichText::new(&t.album).size(13. * scale).color(muted)).truncate()
-                        .sense(Sense::click())).on_hover_text("Открыть альбом").clicked() {
-                        self.album(t.album_id.clone());
-                    }
-                }
-            });
+        match render_focus_meta(ui,now,self.p,scale,self.smoke) {
+            Some(FocusMetaAction::Artist(id)) => self.artist(id),
+            Some(FocusMetaAction::Album(id)) => self.album(id),
+            None => {}
         }
     }
 
@@ -378,5 +553,150 @@ fn retina_focus_reserves_physical_art_and_keeps_actions_in_view() {
             assert!(target as f32 >= layout.cover.width() * dpi);
             assert!(cover_target(layout.cover.width(), dpi, 1024) <= 1024);
         }
+    }
+}
+
+#[cfg(test)]
+fn focus_meta_fixture(codec:&str, multi:bool)->PlayerSnapshot {
+    use ym_api::items::ArtistRef;
+    let refs=vec![
+        ArtistRef{id:"test-artist-a".into(),name:"Александра Сергеевна Константинопольская".into()},
+        ArtistRef{id:"test-artist-b".into(),name:"Северный квартет".into()},
+        ArtistRef{id:"test-artist-c".into(),name:"Вечерний ансамбль".into()},
+    ];
+    let refs=if multi {refs}else{refs.into_iter().take(1).collect()};
+    PlayerSnapshot {
+        codec:codec.into(),
+        track:Some(TrackItem{
+            title:"Очень длинное тестовое название для проверки полной подписи и обрезки текста в плеере".into(),
+            artists:refs.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(", "),
+            artist_refs:refs,
+            album:"Синтетический альбом для проверки интерфейса".into(),album_id:"test-album".into(),
+            track_id:"test-focus-metadata".into(),available:true,..Default::default()
+        }),..Default::default()
+    }
+}
+
+#[cfg(test)]
+fn focus_meta_test_frame(ctx:&Context,screen:Vec2,meta:Rect,scale:f32,pixels:f32,p:Palette,now:&PlayerSnapshot,time:f64,events:Vec<Event>) -> (FullOutput,Option<FocusMetaAction>) {
+    let mut raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,screen)),time:Some(time),focused:true,events,..Default::default()};
+    raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(pixels);
+    let mut action=None;
+    let out=ctx.run(raw,|ctx|{
+        CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx,|ui|{
+            let mut child=cell(ui,"focus-meta-qa",meta);
+            action=render_focus_meta(&mut child,now,p,scale,true);
+        });
+    });
+    (out,action)
+}
+
+#[cfg(test)]
+fn focus_click(pos:Pos2)->Vec<Event> {
+    let mut events=vec![Event::PointerMoved(pos)];
+    for pressed in [true,false]{events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});}
+    events
+}
+
+#[cfg(test)]
+fn each_focus_shape(s:&Shape, visit:&mut impl FnMut(&Shape)) {
+    if let Shape::Vec(shapes)=s {for s in shapes{each_focus_shape(s,visit);}} else {visit(s);}
+}
+
+#[test]
+fn focus_metadata_replacement_stays_whole_and_normal_rows_are_single_line() {
+    for dpi in [1.,1.5,2.] {
+        for (physical_w,physical_h) in [(1920.,1080.),(2560.,1440.),(3840.,2160.),(740.,1080.)] {
+            for lyrics in [false,true] {
+                for codec in ["S3","FLAC"] {
+                    let ctx=Context::default();fonts(&ctx);
+                    let settings=SettingsStore::in_memory();
+                    let p=Palette::apply(&ctx,&settings,None);
+                    let screen=vec2(physical_w/dpi,physical_h/dpi);
+                    let inner=Rect::from_min_size(pos2(14.,42.),screen-vec2(28.,56.));
+                    let l=FocusLayout::new(inner,lyrics);
+                    let now=focus_meta_fixture(codec,true);
+                    let out=focus_meta_test_frame(&ctx,screen,l.meta,l.scale,dpi,p,&now,0.,vec![]).0;
+                    let show_badge=codec=="S3"&&l.meta.height()/l.scale>=74.;
+                    let badge=ctx.data(|d|d.get_temp::<Rect>(Id::new("focus-meta-badge-rect")));
+                    assert_eq!(badge.is_some(),show_badge,"{physical_w}x{physical_h} @{dpi}, lyrics {lyrics}");
+                    let fill=p.bg.lerp_to_gamma(p.accent,0.16);
+                    let mut painted=0;
+                    for es in &out.shapes {
+                        each_focus_shape(&es.shape,&mut |s|{
+                            if let Shape::Rect(r)=s {
+                                if r.fill==fill && badge.is_some_and(|b|b.intersect(r.rect).is_positive()) {
+                                    painted+=1;
+                                    assert!(es.clip_rect.expand(0.01).contains_rect(r.rect),"badge clip {:?} {:?}",es.clip_rect,r.rect);
+                                    assert!(l.meta.expand(0.01).contains_rect(r.rect),"pill escapes metadata");
+                                    assert!(r.corner_radius.nw>0 && r.corner_radius.sw>0);
+                                }
+                            }
+                            if let Shape::Text(t)=s {
+                                if t.galley.job.text==now.track.as_ref().unwrap().title || t.galley.job.text==now.track.as_ref().unwrap().artists {
+                                    assert_eq!(t.galley.rows.len(),1,"metadata title/artist must not wrap");
+                                }
+                            }
+                        });
+                    }
+                    assert_eq!(painted,usize::from(show_badge),"one painted pill only");
+                    if let Some(b)=badge {
+                        assert!(l.meta.expand(0.01).contains_rect(b), "{physical_w}x{physical_h} @{dpi}: badge {b:?} vs meta {:?}", l.meta);
+                        assert!(!b.intersect(l.transport).is_positive());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn focus_metadata_tooltip_is_single_and_artist_album_click_targets_survive() {
+    for (screen,meta,scale,dpi) in [
+        (vec2(1280.,760.),Rect::from_min_size(pos2(600.,280.),vec2(460.,168.)),1.5,1.),
+        (vec2(440.,570.),Rect::from_min_size(pos2(112.,44.),vec2(300.,92.)),0.9,2.),
+    ] {
+        let ctx=Context::default();fonts(&ctx);
+        let settings=SettingsStore::in_memory();let p=Palette::apply(&ctx,&settings,None);
+        ctx.style_mut(|s|s.interaction.tooltip_delay=0.05);
+        let now=focus_meta_fixture("S3",true);
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,0.,vec![]);
+        let title=ctx.data(|d|d.get_temp::<Pos2>(Id::new("focus-meta-title-anchor"))).unwrap();
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,0.15,vec![Event::PointerMoved(title)]);
+        let mut tips=0;
+        for time in [0.35,0.6,0.85] {
+            let out=focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,time,vec![]).0;
+            tips=0;
+            for es in &out.shapes {
+                each_focus_shape(&es.shape,&mut |s|if let Shape::Text(t)=s {
+                    if t.galley.job.text==now.track.as_ref().unwrap().title && !meta.contains(t.pos) {
+                        tips+=1;
+                        let rect=Rect::from_min_size(t.pos,t.galley.size());
+                        assert!(!meta.intersect(rect).is_positive(),"tooltip obscures metadata: {meta:?} {rect:?}");
+                    }
+                });
+            }
+        }
+        assert_eq!(tips,1,"exactly one full-title hover tooltip");
+        let artist=ctx.data(|d|d.get_temp::<Pos2>(Id::new("focus-meta-artist-anchor"))).unwrap();
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,1.,focus_click(artist));
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,1.1,vec![]);
+        let targets=(0usize..3).map(|i|ctx.data(|d|d.get_temp::<Rect>(Id::new(("focus-meta-artist-item",i)))).unwrap()).collect::<Vec<_>>();
+        for row in &targets {
+            assert!(Rect::from_min_size(Pos2::ZERO,screen).expand(1.).contains_rect(*row),"menu row beyond screen {row:?}");
+            assert!(!meta.intersect(*row).is_positive(),"artist chooser obscures metadata {meta:?} {row:?}");
+        }
+        for pair in targets.windows(2){assert!(pair[0].bottom()+2.<=pair[1].top(),"rows lack spacing");}
+        let action=focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,1.3,focus_click(targets[1].center())).1;
+        assert!(matches!(action,Some(FocusMetaAction::Artist(ref id)) if id=="test-artist-b"));
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,1.4,vec![]);
+        let album=ctx.data(|d|d.get_temp::<Pos2>(Id::new("focus-meta-album-anchor"))).unwrap();
+        let action=focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&now,1.5,focus_click(album)).1;
+        assert!(matches!(action,Some(FocusMetaAction::Album(ref id)) if id=="test-album"));
+        let single=focus_meta_fixture("FLAC",false);
+        focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&single,1.7,vec![]);
+        let artist=ctx.data(|d|d.get_temp::<Pos2>(Id::new("focus-meta-artist-anchor"))).unwrap();
+        let action=focus_meta_test_frame(&ctx,screen,meta,scale,dpi,p,&single,1.8,focus_click(artist)).1;
+        assert!(matches!(action,Some(FocusMetaAction::Artist(ref id)) if id=="test-artist-a"));
     }
 }

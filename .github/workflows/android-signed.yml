@@ -7,12 +7,12 @@ on:
         description: Expected APK versionName (X.Y.Z)
         required: true
         type: string
-        default: '0.5.0'
+        default: '0.5.1'
       version_code:
         description: Expected APK versionCode (increase with each update)
         required: true
         type: string
-        default: '34'
+        default: '35'
 
   workflow_call:
     inputs:
@@ -71,14 +71,41 @@ jobs:
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:?Android SDK is missing from this runner}"
-          if [[ ! -f "$sdk/platforms/android-37.0/android.jar" || ! -x "$sdk/build-tools/36.0.0/aapt2" ]]; then
+          if [[ ! -f "$sdk/platforms/android-37.0/android.jar" || ! -x "$sdk/build-tools/36.0.0/aapt2" || ! -x "$sdk/build-tools/36.0.0/apksigner" || ! -x "$sdk/build-tools/36.0.0/zipalign" ]]; then
             "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'platforms;android-37.0' 'build-tools;36.0.0'
           fi
           test -f "$sdk/platforms/android-37.0/android.jar"
-          test -x "$sdk/build-tools/36.0.0/aapt2"
+          test -x "$sdk/build-tools/36.0.0/aapt2" && test -x "$sdk/build-tools/36.0.0/apksigner" && test -x "$sdk/build-tools/36.0.0/zipalign"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
       - name: Run Android unit tests without OAuth configuration
         working-directory: android
         run: ./gradlew --no-daemon --no-configuration-cache --no-build-cache :app:testDebugUnitTest
+      - name: Render stable offline dialog fixtures
+        working-directory: android
+        run: ./gradlew --no-daemon --no-configuration-cache --no-build-cache -I qa/dialogs/visual.gradle :app:testDebugUnitTest --tests '*DialogRenderTest'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lunavo-android-stable-dialog-qa
+          path: android/app/build/qa-dialogs/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Warm unsigned release build with inert fixtures
+        working-directory: android
+        env:
+          LUNAVO_YM_CLIENT_ID: fixture1
+          LUNAVO_YM_CLIENT_SECRET: fixture2
+          LUNAVO_YM_CLIENT: fixture3
+          LUNAVO_YM_SIGN_CLIENT: fixture4
+          LUNAVO_YM_SIGN_KEY: fixture5
+          LUNAVO_YM_LYRICS_SIGN_KEY: fixture6
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --no-configuration-cache --no-build-cache :app:assembleRelease
+          test -s app/build/outputs/apk/release/app-release-unsigned.apk
+          ./gradlew --offline --no-daemon --no-configuration-cache --no-build-cache :app:clean
+          test ! -d app/build/outputs/apk/release
       - name: Build unsigned release APK
         working-directory: android
         # App-side OAuth configuration is recoverable from the APK; secrets keep it out of source control.
@@ -89,11 +116,40 @@ jobs:
           LUNAVO_YM_SIGN_CLIENT: ${{ secrets.LUNAVO_YM_SIGN_CLIENT }}
           LUNAVO_YM_SIGN_KEY: ${{ secrets.LUNAVO_YM_SIGN_KEY }}
           LUNAVO_YM_LYRICS_SIGN_KEY: ${{ secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
-        run: ./gradlew --no-daemon --no-configuration-cache --no-build-cache :app:assembleRelease
-      - name: Stage signing input
+        shell: bash
         run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test ! -d app/build/outputs/apk/release
+          log="$(mktemp "$RUNNER_TEMP/lunavo-stable-build.XXXXXXXX.log")"
+          trap 'rm -f -- "$log"' EXIT
+          if ! ./gradlew --offline --no-daemon --no-configuration-cache --no-build-cache :app:assembleRelease > "$log" 2>&1; then
+            echo 'Configured Android build failed after inert preflight; private compiler output withheld.'; exit 1
+          fi
+          echo 'Configured stable build completed'
+      - name: Stage signing input
+        shell: bash
+        env:
+          EXPECTED_VERSION_NAME: ${{ inputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          input=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$input"
+          badging="$("$tools/aapt2" dump badging "$input")"
+          expected="package: name='app.lunavo.android' versionCode='$EXPECTED_VERSION_CODE' versionName='$EXPECTED_VERSION_NAME'"
+          [[ "$badging" == "$expected"* ]]
+          grep -Fxq "application-label:'Lunavo'" <<< "$badging"
+          if grep -q '^application-debuggable' <<< "$badging" || "$tools/apksigner" verify --verbose "$input" >/dev/null 2>&1; then
+            echo 'Refusing invalid signing input'; exit 1
+          fi
           mkdir -p signing-input
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk signing-input/input.apk
+          "$tools/zipalign" -P 16 -f 4 "$input" signing-input/input.apk
+          "$tools/zipalign" -c -P 16 4 signing-input/input.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android-signing-input-not-for-install
@@ -160,6 +216,7 @@ jobs:
           }
           input=signing-input/input.apk
           validate_apk "$input"
+          if "$tools/apksigner" verify --verbose "$input" >/dev/null 2>&1; then fail 'Refusing previously signed input'; fi
           key="$(mktemp "$RUNNER_TEMP/lunavo-release.XXXXXXXX.p12")"
           trap 'rm -f -- "$key"' EXIT
           trap 'exit 1' HUP INT TERM

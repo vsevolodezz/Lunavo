@@ -22,9 +22,11 @@ fun trackUri(id: String): Uri = Uri.Builder().scheme(SCHEME).authority("track").
 fun trackIdOf(uri: Uri): String? = if (uri.scheme == SCHEME) uri.lastPathSegment else null
 
 /** Откуда играет трек: это нужно учёту прослушиваний ([from], [playlistId]) и волне. */
-data class PlayContext(val from: String, val playlistId: String = "", val wave: Boolean = false) {
+data class PlayContext(val from: String, val playlistId: String = "", val wave: Boolean = false,
+    val sessionId: String = "", val batchId: String = "", val seeds: String = "") {
     companion object {
         // Метки источника — как у десктопного клиента: с ними учёт прослушиваний проверен
+        const val PRIVATE_ROOM = "lunavo-private-joint-wave"
         val Liked = PlayContext("desktop_win-own_tracks-track-default")
         val Wave = PlayContext("desktop_win-radio-user-onyourwave-default", wave = true)
 
@@ -41,6 +43,8 @@ fun MediaItem.playContext(): PlayContext {
     return PlayContext(
         from = extras?.getString("from") ?: PlayContext.Liked.from,
         playlistId = extras?.getString("playlistId").orEmpty(),
+        sessionId = extras?.getString("radioSessionId").orEmpty(), batchId = extras?.getString("batchId").orEmpty(),
+        seeds = extras?.getString("seeds").orEmpty(),
         wave = extras?.getBoolean("wave") ?: false,
     )
 }
@@ -53,6 +57,7 @@ fun Track.toMediaItem(context: PlayContext): MediaItem {
         putString("from", context.from)
         putString("playlistId", context.playlistId)
         putBoolean("wave", context.wave)
+        putString("radioSessionId", context.sessionId); putString("batchId", context.batchId); putString("seeds", context.seeds)
         putString("albumId", albumId)
         putString("version", version)
         putString("coverUri", coverUri)

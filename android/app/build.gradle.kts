@@ -21,6 +21,13 @@ fun javaLiteral(value: String): String = buildString {
     append('"')
 }
 
+// Tests can opt in to a distinct package/launcher label. Stable builds are unchanged.
+val previewProperty = providers.gradleProperty("lunavoHistoryPreview").orNull
+require(previewProperty == null || previewProperty == "true" || previewProperty == "false") {
+    "lunavoHistoryPreview must be true or false"
+}
+val historyPreview = previewProperty == "true"
+
 android {
     namespace = "app.lunavo.android"
     compileSdk = 37
@@ -29,8 +36,8 @@ android {
         applicationId = "app.lunavo.android"
         minSdk = 33
         targetSdk = 36
-        versionCode = 34
-        versionName = "0.5.0"
+        versionCode = 35
+        versionName = "0.5.1"
         ymValues.forEach { (name, value) ->
             // Invalid or absent debug configuration stays empty; never substitute production values.
             buildConfigField("String", name, javaLiteral(if (missingYmVariables.isEmpty()) value else ""))
@@ -38,10 +45,29 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            if (historyPreview) {
+                applicationIdSuffix = ".historypreview"
+                versionNameSuffix = "-preview"
+            }
+        }
         release {
+            if (historyPreview) {
+                applicationIdSuffix = ".historypreview"
+                versionNameSuffix = "-preview"
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+
+    if (historyPreview) {
+        // Preview cannot request APK installation or masquerade as the stable launcher.
+        listOf("debug", "release").forEach { variant ->
+            val sources = sourceSets.getByName(variant)
+            sources.manifest.srcFile("src/preview/AndroidManifest.xml")
+            sources.res.srcDir("src/preview/res")
         }
     }
 
