@@ -5,6 +5,7 @@ import pathlib
 import plistlib
 import re
 import shutil
+import tomllib
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,7 +23,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def verify_version(version, code):
+def verify_version(version, code, root=ROOT):
     require(re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version),
             "Expected an X.Y.Z version")
     require(re.fullmatch(r"[1-9][0-9]{0,9}", code) and int(code) <= 2100000000, "Invalid versionCode")
@@ -32,8 +33,24 @@ def verify_version(version, code):
         ("android/app/build.gradle.kts", r'^\s*versionCode\s*=\s*([0-9]+)', code),
         ("ios/build.py", r'CFBundleShortVersionString\s*=\s*"([^"]+)"', version),
     ):
-        match = re.search(pattern, (ROOT / filename).read_text(encoding="utf-8"), flags=re.M)
+        match = re.search(pattern, (root / filename).read_text(encoding="utf-8"), flags=re.M)
         require(match and match[1] == expected, f"Version in {filename} does not match dispatch input")
+
+    # Cargo can inherit the workspace version; the explicit desktop version
+    # alone is not sufficient. Locked local packages must agree before release.
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    require(workspace["package"]["version"] == version, "Workspace version mismatch")
+    names = set()
+    for member in workspace["members"]:
+        package = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+        inherited = package["version"] == {"workspace": True}
+        require(inherited or package["version"] == version, f"Version mismatch in {member}")
+        require(package["name"] not in names, "Duplicate workspace package name")
+        names.add(package["name"])
+    locked = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    local = [p for p in locked if p["name"] in names and "source" not in p]
+    require(len(local) == len(names) and {p["name"] for p in local} == names and
+            all(p["version"] == version for p in local), "Cargo.lock local package version mismatch")
 
 
 def validate_payload(path, version):

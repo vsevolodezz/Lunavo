@@ -10,6 +10,18 @@ internal class WaveHistory(private val limit: Int = 60) {
 
     fun clear() = recent.clear()
 
+    /** The cloud list is newest first. Keep current-session occurrences as the newer fallback. */
+    fun mergeCloud(ids: List<String>) {
+        val session = recent.values.toList()
+        recent.clear()
+        for (full in ids.take(limit).asReversed() + session) {
+            val id = full.substringBefore(':')
+            if (!app.lunavo.android.api.catalogId(id)) continue
+            recent.remove(id); recent[id] = full
+        }
+        while (recent.size > limit) recent.remove(recent.keys.first())
+    }
+
     fun remember(tracks: List<Track>) {
         for (track in tracks) {
             val id = canonical(track)

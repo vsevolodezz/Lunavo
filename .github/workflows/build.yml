@@ -25,26 +25,47 @@ jobs:
       github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Prepare Windows tooling
+      - name: Verify the exact reviewed source and prepare Windows tooling
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Incorrect source commit' }
+          if (git status --porcelain --untracked-files=no) { throw 'Source is not clean' }
           $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$rc) { throw 'Windows SDK missing' }
           $env:PATH = "$($rc.DirectoryName);$env:PATH"
           $rc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $compiler = "C:\Program Files (x86)\NSIS\makensis.exe"
-          if (!(Test-Path $compiler)) { choco install nsis -y --no-progress }
+          if (!(Test-Path $compiler)) { choco install nsis -y --no-progress; if ($LASTEXITCODE) { throw 'NSIS install failed' } }
           if (!(Test-Path $compiler)) { $compiler = (Get-Command makensis.exe -ErrorAction Stop).Source }
           "LUNAVO_NSIS=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Verify installer paths and update shutdown
-        run: python -m unittest discover -s packaging/windows -p 'test_*.py'
+          cargo fetch --locked
+          if ($LASTEXITCODE) { throw 'Cargo fetch failed' }
+      - name: Verify pinned runtime and run tests without production values
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force target/release | Out-Null
+          $archive = 'target/mpv-dev.7z'
+          Invoke-WebRequest 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5') { throw 'Wrong mpv archive checksum' }
+          & 'C:\Program Files\7-Zip\7z.exe' e $archive -otarget/release -aos -r libmpv-2.dll
+          if ($LASTEXITCODE) { throw 'Cannot extract libmpv' }
+          if ((Get-FileHash target/release/libmpv-2.dll -Algorithm SHA256).Hash -ne '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A') { throw 'Wrong DLL checksum' }
+          python -m unittest discover -s packaging/windows -p 'test_*.py'
+          if ($LASTEXITCODE) { throw 'Packaging tests failed' }
+          $env:YAMUSIC_LIBMPV = "$pwd\target\release\libmpv-2.dll"
+          cargo test --locked --offline --workspace
+          if ($LASTEXITCODE) { throw 'Workspace tests failed' }
       - name: Build Windows client
         shell: pwsh
         env:
+          CARGO_NET_OFFLINE: 'true'
           LUNAVO_YM_CLIENT_ID: ${{ github.event_name == 'pull_request' && 'fixture1' || secrets.LUNAVO_YM_CLIENT_ID }}
           LUNAVO_YM_CLIENT_SECRET: ${{ github.event_name == 'pull_request' && 'fixture2' || secrets.LUNAVO_YM_CLIENT_SECRET }}
           LUNAVO_YM_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture3' || secrets.LUNAVO_YM_CLIENT }}
@@ -52,7 +73,15 @@ jobs:
           LUNAVO_YM_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture5' || secrets.LUNAVO_YM_SIGN_KEY }}
           LUNAVO_YM_LYRICS_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture6' || secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($setting in @('LUNAVO_YM_CLIENT_ID','LUNAVO_YM_CLIENT_SECRET','LUNAVO_YM_CLIENT','LUNAVO_YM_SIGN_CLIENT','LUNAVO_YM_SIGN_KEY','LUNAVO_YM_LYRICS_SIGN_KEY')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($setting))) { throw "Required provider configuration missing: $setting" }
+          }
           ./build_windows.ps1 -Setup -Compiler $env:LUNAVO_NSIS
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=no)) { throw 'Source changed during build' }
+          $engine = Start-Process -FilePath "$pwd\target\release\lunavo.exe" -ArgumentList '--verify-engine' -WorkingDirectory "$pwd\target\release" -Wait -PassThru
+          if ($engine.ExitCode) { throw 'Engine verification failed' }
           $installers = @(Get-ChildItem target -File -Filter 'Lunavo-*-x64-setup.exe')
           if ($installers.Count -ne 1) { throw 'Expected one versioned NSIS installer' }
           $portable = @(Get-ChildItem target -File -Filter 'Lunavo-Windows-*-x64-portable.zip')
@@ -60,12 +89,17 @@ jobs:
           New-Item -ItemType Directory -Force target/dist | Out-Null
           Copy-Item -LiteralPath $installers[0].FullName -Destination target/dist/Lunavo-Setup.exe
           Copy-Item -LiteralPath $portable[0].FullName -Destination target/dist/Lunavo-Portable.zip
-      - name: Test Rust workspace
-        shell: pwsh
-        run: |
-          $env:YAMUSIC_LIBMPV = "$pwd\target\release\libmpv-2.dll"
-          cargo test --locked --workspace
-      - uses: actions/upload-artifact@v4
+      - name: Capture actual offline Windows dialog scenes
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: python packaging/windows/dialog_screens.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lunavo-windows-dialog-qa
+          path: target/dialog-shots/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'workflow_dispatch'
         with:
           name: lunavo-windows

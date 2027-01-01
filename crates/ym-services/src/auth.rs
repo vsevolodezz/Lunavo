@@ -158,6 +158,8 @@ fn unix_now() -> f64 {
 #[derive(Default)]
 struct Inner {
     session: Option<(YmClient, Account)>,
+    session_since: Option<std::time::Instant>,
+    logout_pending: bool,
     /// опрос device flow
     poll: Option<JoinHandle<()>>,
     /// номер попытки входа по коду: отменённый опрос не должен ничего менять
@@ -191,6 +193,7 @@ impl AuthService {
 
     /// Восстановить сессию из keyring: checking → (токен есть) signingIn без сохранения | signedOut.
     pub fn start(&self) {
+        if self.logout_pending() { self.sign_out(); return; }
         self.set_state(AuthState::Checking);
         let Some(me) = self.me.upgrade() else { return };
         let epoch = {
@@ -258,34 +261,53 @@ impl AuthService {
         self.on_token_received(token);
     }
 
-    /// Забыть клиента и аккаунт, удалить токен, tokenStorage = "", signedOut, событие SignedOut.
+    /// Revoke the in-memory session immediately, but do not claim that stored
+    /// credentials were cleared before the serialized storage operation finishes.
     pub fn sign_out(&self) {
         self.cancel_login();
-        {
+        let epoch={
             let mut inner = lock(&self.inner);
             inner.session = None;
+            inner.session_since = None;
+            inner.logout_pending = true;
             inner.signin_gen += 1;
-        }
+            inner.signin_gen
+        };
         self.snapshot.send_if_modified(|s| {
             let changed = s.account.is_some();
             s.account = None;
             changed
         });
-        let tokens = self.tokens.clone();
+        self.set_storage("");
+        self.set_error("");
+        self.set_state(AuthState::Checking);
+        let _ = self.events.send(AuthEvent::SignedOut);
+        let Some(me)=self.me.upgrade() else{return};
         self.token_work.run(async move {
-            if let Err(e) = tokens.clear().await {
-                tracing::warn!("не удалось удалить токен: {e}");
+            let result=me.tokens.clear().await;
+            let mut inner=lock(&me.inner);
+            if inner.signin_gen!=epoch {return;}
+            match result {
+                Ok(())=>{
+                    inner.logout_pending=false;
+                    me.set_state(AuthState::SignedOut);
+                }
+                Err(err)=>{
+                    tracing::warn!("не удалось удалить токен: {err}");
+                    me.set_error("Не удалось полностью удалить сохранённые данные входа. Повторите выход.");
+                    me.set_state(AuthState::Error);
+                }
             }
         });
-        self.set_storage("");
-        self.set_state(AuthState::SignedOut);
-        let _ = self.events.send(AuthEvent::SignedOut);
     }
 
-    /// = start()
+    /// Retrying failed logout must never restore the very credential the user
+    /// asked us to forget.
     pub fn retry(&self) {
-        self.start();
+        if self.logout_pending() { self.sign_out(); } else { self.start(); }
     }
+
+    pub fn logout_pending(&self)->bool { lock(&self.inner).logout_pending }
 
     pub fn client(&self) -> Option<YmClient> {
         lock(&self.inner).session.as_ref().map(|(client, _)| client.clone())
@@ -300,9 +322,17 @@ impl AuthService {
         lock(&self.inner).session.clone()
     }
 
+    pub(crate) fn session_at(&self, selected_at: std::time::Instant) -> Option<(YmClient, Account)> {
+        let inner=lock(&self.inner);
+        inner.session_since.filter(|since|*since<=selected_at)?;
+        inner.session.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn install_test_session(&self, client: YmClient, uid: i64) {
-        lock(&self.inner).session = Some((client, Account { uid, ..Account::default() }));
+        let mut inner=lock(&self.inner);
+        inner.session=Some((client,Account {uid,..Account::default()}));
+        inner.session_since=Some(std::time::Instant::now());
     }
 
     pub fn snapshot(&self) -> AuthSnapshot {
@@ -385,7 +415,9 @@ impl AuthService {
                 if inner.signin_gen != epoch { return; }
                 match validated {
                     Ok((client, account, storage)) => {
+                        inner.logout_pending=false;
                         inner.session = Some((client, account.clone()));
+                        inner.session_since=Some(std::time::Instant::now());
                         this.set_storage(&storage);
                         this.snapshot.send_modify(|s| s.account = Some(account.clone()));
                         this.set_state(AuthState::SignedIn);
@@ -393,6 +425,7 @@ impl AuthService {
                     }
                     Err(LoginError::Api(ApiError::Unauthorized(_))) => {
                         inner.session = None;
+                        inner.session_since=None;
                         this.snapshot.send_modify(|s| s.account = None);
                         this.set_storage("");
                         this.set_error("Токен недействителен или отозван — войдите заново");
@@ -519,4 +552,33 @@ mod tests {
         assert_eq!(account, Account { uid: 7, login: "login".into(), display_name: "Full".into(), has_plus: true });
         assert_eq!(Account::from_status(&AccountStatus::default()), Account::default());
     }
+}
+
+#[tokio::test]
+async fn old_prepared_event_cannot_bind_to_later_account(){
+    let rt=Handle::current();let auth=AuthService::new(rt,TokenStore::file_only(std::env::temp_dir().join(format!("lunavo-test-{}",uuid::Uuid::new_v4()))));
+    let first=YmClient::new(Some("synthetic-A".into())).unwrap();auth.install_test_session(first.clone(),1);
+    let old=std::time::Instant::now();assert!(auth.session_at(old).unwrap().0.same_session(&first));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let second=YmClient::new(Some("synthetic-B".into())).unwrap();auth.install_test_session(second.clone(),2);
+    assert!(auth.session_at(old).is_none());let fresh=auth.session_at(std::time::Instant::now()).unwrap();assert_eq!(fresh.1.uid,2);assert!(fresh.0.same_session(&second));
+}
+
+
+#[tokio::test]
+async fn failed_logout_does_not_claim_success_and_retry_never_restores() {
+    let path=std::env::temp_dir().join(format!("lunavo-logout-test-{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap(); // remove_file must fail on directory
+    let auth=AuthService::new(Handle::current(),TokenStore::file_only(&path));
+    auth.install_test_session(YmClient::new(Some("synthetic".into())).unwrap(),12);
+    let mut watch=auth.watch();
+    auth.sign_out();
+    assert!(auth.session().is_none());
+    tokio::time::timeout(Duration::from_secs(2),watch.wait_for(|s|s.state==AuthState::Error)).await.unwrap().unwrap();
+    assert!(auth.logout_pending());
+    assert!(auth.snapshot().error_text.contains("Повторите выход"));
+    std::fs::remove_dir(&path).unwrap();
+    auth.retry();
+    tokio::time::timeout(Duration::from_secs(2),watch.wait_for(|s|s.state==AuthState::SignedOut)).await.unwrap().unwrap();
+    assert!(auth.session().is_none()&&!auth.logout_pending());
 }

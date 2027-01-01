@@ -32,22 +32,30 @@ jobs:
   notices:
     if: >-
       github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && github.repository_id == '1518110906' && github.repository == 'vsevolodezz/Lunavo' && github.actor == 'vsevolodezz' && github.triggering_actor == 'vsevolodezz' && github.ref == 'refs/heads/main')
     name: Exact upstream source and licenses
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Verify the selected source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: iina/deps-buildscripts
           ref: 481d85063ad9dead4251fc199d3869acec6318c8
           path: deps-recipe
           persist-credentials: false
       - run: python3 packaging/macos/source_notices.py --recipe deps-recipe --out notices
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-third-party-notices
           path: notices/
@@ -75,67 +83,121 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       HOMEBREW_NO_ANALYTICS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Static package tests
+      - name: Verify source, architecture and packaging tests
+        shell: bash
         run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
           test "$(uname -m)" = "${{ matrix.arch }}"
+          # macOS /var is a symlink to /private/var; the fixture executable paths
+          # are compared exactly. Keep the tests consistent with preview CI.
+          export TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
           python3 -m unittest discover -s packaging/macos -p 'test_*.py'
+          PYTHONOPTIMIZE=1 python3 -m unittest discover -s packaging/macos -p 'test_*.py'
           bash -n packaging/macos/prepare_deps.sh
       - name: Fetch or build pinned libmpv runtime
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash packaging/macos/prepare_deps.sh "${{ matrix.arch }}" "$RUNNER_TEMP/lunavo-mpv"
-      - name: Prepare Rust toolchain
+      - name: Prepare Rust toolchain and fetch locked dependencies
+        shell: bash
         run: |
+          set -euo pipefail
           rustup toolchain install 1.101.0 --profile minimal
           rustup target add --toolchain 1.101.0 "${{ matrix.target }}"
-      - name: Test desktop client without production credentials
-        env:
-          LUNAVO_YM_CLIENT_ID: fixture1
-          LUNAVO_YM_CLIENT_SECRET: fixture2
-          LUNAVO_YM_CLIENT: fixture3
-          LUNAVO_YM_SIGN_CLIENT: fixture4
-          LUNAVO_YM_SIGN_KEY: fixture5
-          LUNAVO_YM_LYRICS_SIGN_KEY: fixture6
+          cargo +1.101.0 fetch --locked --target "${{ matrix.target }}"
+      - name: Test desktop sources without provider configuration
+        # Debug mode intentionally leaves provider settings empty and blocks live API calls.
+        shell: bash
         run: |
-          cargo +1.101.0 test --locked --release --target "${{ matrix.target }}" -p lunavo --lib
+          set -euo pipefail
+          unset LUNAVO_YM_CLIENT_ID LUNAVO_YM_CLIENT_SECRET LUNAVO_YM_CLIENT LUNAVO_YM_SIGN_CLIENT LUNAVO_YM_SIGN_KEY LUNAVO_YM_LYRICS_SIGN_KEY
+          cargo +1.101.0 test --locked --offline --target "${{ matrix.target }}" --lib -p ym-api -p ym-player -p ym-services -p ym-platform -p lunavo
       - name: Compile desktop client
         env:
+          CARGO_NET_OFFLINE: 'true'
           LUNAVO_YM_CLIENT_ID: ${{ github.event_name == 'pull_request' && 'fixture1' || secrets.LUNAVO_YM_CLIENT_ID }}
           LUNAVO_YM_CLIENT_SECRET: ${{ github.event_name == 'pull_request' && 'fixture2' || secrets.LUNAVO_YM_CLIENT_SECRET }}
           LUNAVO_YM_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture3' || secrets.LUNAVO_YM_CLIENT }}
           LUNAVO_YM_SIGN_CLIENT: ${{ github.event_name == 'pull_request' && 'fixture4' || secrets.LUNAVO_YM_SIGN_CLIENT }}
           LUNAVO_YM_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture5' || secrets.LUNAVO_YM_SIGN_KEY }}
           LUNAVO_YM_LYRICS_SIGN_KEY: ${{ github.event_name == 'pull_request' && 'fixture6' || secrets.LUNAVO_YM_LYRICS_SIGN_KEY }}
+        shell: bash
         run: |
-          cargo +1.101.0 build --locked --release --target "${{ matrix.target }}" -p lunavo
-      - uses: actions/download-artifact@v4
+          set -euo pipefail
+          # Refuse to package a client without its full provider configuration.
+          # The PR-only synthetic fixtures satisfy the same check. Never echo values.
+          require_provider() {
+            if [[ ! "$2" =~ [^[:space:]] ]]; then
+              printf '::error::Missing provider configuration: %s\n' "$1"
+              exit 1
+            fi
+          }
+          require_provider LUNAVO_YM_CLIENT_ID "${LUNAVO_YM_CLIENT_ID:-}"
+          require_provider LUNAVO_YM_CLIENT_SECRET "${LUNAVO_YM_CLIENT_SECRET:-}"
+          require_provider LUNAVO_YM_CLIENT "${LUNAVO_YM_CLIENT:-}"
+          require_provider LUNAVO_YM_SIGN_CLIENT "${LUNAVO_YM_SIGN_CLIENT:-}"
+          require_provider LUNAVO_YM_SIGN_KEY "${LUNAVO_YM_SIGN_KEY:-}"
+          require_provider LUNAVO_YM_LYRICS_SIGN_KEY "${LUNAVO_YM_LYRICS_SIGN_KEY:-}"
+          cargo +1.101.0 build --locked --offline --release --target "${{ matrix.target }}" -p lunavo
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: macos-third-party-notices
           path: notices
       - name: Bundle, ad-hoc sign and verify mounted DMG
+        shell: bash
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
           cp "$RUNNER_TEMP/lunavo-mpv/provenance.txt" notices/BINARY-PROVENANCE.txt
-          git rev-parse HEAD > notices/LUNAVO-SOURCE-COMMIT.txt
+          printf '%s\n' "$GITHUB_SHA" > notices/LUNAVO-SOURCE-COMMIT.txt
           python3 packaging/macos/bundle.py \
             --arch "${{ matrix.arch }}" \
             --exe target/${{ matrix.target }}/release/lunavo \
             --deps "$RUNNER_TEMP/lunavo-mpv/libs" --notices notices --out target/macos
+      - name: Capture actual offline dialog scenes from packaged app
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(target/macos/*.dmg)
+          [[ ${#dmgs[@]} -eq 1 && -s "${dmgs[0]}" ]]
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${dmgs[0]}"
+          trap 'hdiutil detach "$mount" && { [[ ! -d "$mount" ]] || rmdir "$mount"; }' EXIT
+          python3 packaging/macos/dialog_screens.py "$mount/Lunavo.app" "target/dialog-shots-${{ matrix.arch }}"
+          printf '%s\n' "$GITHUB_SHA" > "target/dialog-shots-${{ matrix.arch }}/SOURCE.txt"
+          shasum -a 256 "${dmgs[0]}" > "target/dialog-shots-${{ matrix.arch }}/DMG-SHA256.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lunavo-macos-release-qa-${{ matrix.arch }}
+          path: target/dialog-shots-${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7
       - name: Stage release DMG
         if: github.event_name == 'workflow_dispatch'
         env:
           ARCH: ${{ matrix.arch }}
+        shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
           dmgs=(target/macos/*.dmg)
           [[ ${#dmgs[@]} -eq 1 && -s "${dmgs[0]}" ]]
           name=arm64
           if [[ "$ARCH" == x86_64 ]]; then name=x64; fi
           mkdir -p target/dist
           mv "${dmgs[0]}" "target/dist/Lunavo-macOS-$name.dmg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'workflow_dispatch'
         with:
           name: lunavo-macos-${{ matrix.arch }}

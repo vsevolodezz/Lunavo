@@ -389,9 +389,21 @@ pub struct Playlist {
     pub duration_ms: Option<i64>,
     #[serde(deserialize_with = "lenient_string")]
     pub description: Option<String>,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub collective: Option<bool>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub coauthors: Option<Vec<i64>>,
 }
 
 impl Playlist {
+    /// Server-declared collaboration is not supported by this client. Coauthors
+    /// are sufficient evidence even if the optional collective flag is missing.
+    pub fn is_collective(&self)->bool {
+        self.collective==Some(true)||self.coauthors.as_ref().is_some_and(|ids|!ids.is_empty())
+    }
+    pub fn matches_identity(&self,uid:i64,kind:i64)->bool {
+        uid>0&&kind>0&&self.owner_uid().is_none_or(|owner|owner==uid)&&self.kind.is_none_or(|k|k==kind)
+    }
     /// uid плейлиста || owner.uid
     pub fn owner_uid(&self) -> Option<i64> {
         self.uid.filter(|&u| u != 0).or_else(|| self.owner.as_ref().and_then(|o| o.uid))

@@ -60,7 +60,11 @@ __attribute__((objc_root_class))
 + (Class)class;
 - (id)init;
 - (BOOL)isKindOfClass:(Class)c;
+- (BOOL)isEqual:(id)object;
 - (NSString *)description;
+@end
+@interface NSNull : NSObject
++ (NSNull *)null;
 @end
 @interface NSString : NSObject
 - (NSInteger)compare:(NSString *)other options:(NSUInteger)options;
@@ -91,6 +95,7 @@ __attribute__((objc_root_class))
 @end
 @interface NSCharacterSet : NSObject
 + (id)whitespaceAndNewlineCharacterSet;
++ (id)characterSetWithCharactersInString:(NSString *)characters;
 + (id)alphanumericCharacterSet;
 @end
 @interface NSArray : NSObject
@@ -156,6 +161,10 @@ __attribute__((objc_root_class))
 @interface NSURLRequest : NSObject
 @property(readonly) NSURL *URL;
 @end
+@interface NSMutableURLRequest (HistoryCache)
+@property NSInteger cachePolicy;
+@end
+enum { NSURLRequestReloadIgnoringLocalCacheData=1 };
 @interface NSURLSessionTask : NSObject
 - (void)cancel;
 @end
@@ -210,6 +219,7 @@ enum { NSURLSessionResponseCancel=0, NSURLSessionResponseAllow=1 };
 - (NSArray *)arrayForKey:(NSString *)key;
 - (NSString *)stringForKey:(NSString *)key;
 - (void)setObject:(id)value forKey:(NSString *)key;
+- (void)removeObjectForKey:(NSString *)key;
 + (NSUserDefaults *)standardUserDefaults;
 - (BOOL)boolForKey:(NSString *)key;
 - (void)setBool:(BOOL)v forKey:(NSString *)key;
@@ -394,13 +404,15 @@ enum { UIViewContentModeScaleAspectFit=1, UIViewContentModeScaleAspectFill=2 };
 enum { UIModalPresentationPageSheet=1 };
 typedef NSInteger UIAlertControllerStyle;
 typedef NSInteger UIAlertActionStyle;
-enum {UIAlertControllerStyleAlert=1,UIAlertActionStyleDefault=0};
+enum {UIAlertControllerStyleAlert=1,UIAlertActionStyleDefault=0,UIAlertActionStyleCancel=1};
 @interface UIAlertAction : NSObject
 + (UIAlertAction *)actionWithTitle:(NSString *)title style:(UIAlertActionStyle)style handler:(void (^)(UIAlertAction *))handler;
 @end
 @interface UIAlertController : UIViewController
 + (UIAlertController *)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(UIAlertControllerStyle)style;
 - (void)addAction:(UIAlertAction *)action;
+- (void)addTextFieldWithConfigurationHandler:(void (^)(UITextField *))handler;
+@property(readonly) NSArray *textFields;
 @end
 @interface MPVolumeView : UIView
 @property BOOL showsVolumeSlider;
@@ -454,6 +466,7 @@ enum { AVPlayerTimeControlStatusPaused=0, AVPlayerTimeControlStatusWaitingToPlay
 @end
 extern NSString *NSHomeDirectory(void);
 extern int UIApplicationMain(int, char **, NSString *, NSString *);
+extern NSData *UIImageJPEGRepresentation(UIImage *,CGFloat);
 extern void CCHmac(unsigned, const void *, NSUInteger, const void *, NSUInteger,
                    void *);
 extern long time(long *);
@@ -470,6 +483,7 @@ extern int SecItemAdd(CFDictionaryRef, CFTypeRef *);
 #endif
 #ifndef WITH_APPLE_SDK
 @interface NSNumber : NSObject
+- (const char *)objCType;
 + (id)numberWithBool:(BOOL)v;
 @property(readonly) unsigned long long unsignedLongLongValue;
 @end
@@ -816,5 +830,26 @@ extern const NSUInteger UIAccessibilityTraitButton;
 @interface UIView (LunavoSwipes)
 - (void)addGestureRecognizer:(UIGestureRecognizer *)recognizer;
 @property(copy) NSArray *accessibilityCustomActions;
+@end
+#endif
+#ifndef WITH_APPLE_SDK
+@interface NSDate : NSObject
++ (NSDate *)date;
+@property(readonly) double timeIntervalSince1970;
+@end
+enum { NSISO8601DateFormatWithInternetDateTime=1907,NSISO8601DateFormatWithFractionalSeconds=2048 };
+@interface NSISO8601DateFormatter : NSObject
+@property NSUInteger formatOptions;
+- (NSString *)stringFromDate:(NSDate *)date;
+@end
+@interface NSUUID : NSObject
++ (NSUUID *)UUID;
+@property(readonly) NSString *UUIDString;
+@end
+@interface AVPlayer (ListeningSeek)
+- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)before toleranceAfter:(CMTime)after completionHandler:(void (^)(BOOL))completion;
+@end
+@interface NSMutableArray (ListeningQueue)
+- (void)removeObjectAtIndex:(NSUInteger)index;
 @end
 #endif

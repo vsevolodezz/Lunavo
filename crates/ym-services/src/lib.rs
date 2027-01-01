@@ -26,6 +26,7 @@ pub use auth::{Account, AuthEvent, AuthService, AuthSnapshot, AuthState};
 pub use catalog::{AlbumPage, ArtistPage, CatalogService, SearchBest, SearchKind, SearchResults, SearchTotals};
 pub use library::{FeedbackKind, LibraryEvent, LibraryService, PlaylistKey};
 pub use lyrics::{LyricsService, LyricsSnapshot, LyricsStatus};
+pub use reporter::{HistoryReportStatus,HistoryReadback};
 pub use wave::{WaveEvent, WaveGroup, WaveItem, WaveService, WaveSnapshot};
 
 /// Изменение списка — мост применяет его к DictListModel (begin/endInsertRows и т. д.).
@@ -76,6 +77,8 @@ pub struct Services {
     pub lyrics: Arc<LyricsService>,
     pub player: ym_player::PlayerHandle,
     app_requests: broadcast::Sender<AppRequest>,
+    reporter: Option<reporter::Drain>,
+    history_reporter: Arc<reporter::HistoryReporter>,
     /// остановка MPRIS при выходе (Some — сервер запускался)
     mpris: Arc<Mutex<Option<glue::MprisStop>>>,
 }
@@ -114,7 +117,8 @@ impl Services {
         );
         let fetcher = ym_lyrics::LyricsFetcher::new(ym_platform::dirs::cache_subdir("lyrics"));
         let lyrics = LyricsService::new(rt.clone(), auth.clone(), player.clone(), fetcher);
-        reporter::spawn(rt, auth.clone(), player.clone(), options.no_report);
+        let history_reporter = Arc::new(reporter::HistoryReporter::default());
+        let reporter = reporter::spawn(rt, auth.clone(), player.clone(), wave.clone(), options.no_report, history_reporter.clone());
         glue::spawn_settings_glue(rt, settings.clone(), player.clone());
 
         let (app_requests, _) = broadcast::channel(16);
@@ -133,8 +137,16 @@ impl Services {
             lyrics,
             player,
             app_requests,
+            reporter,
+            history_reporter,
             mpris: Arc::new(Mutex::new(mpris)),
         })
+    }
+
+    pub fn observe_cloud_history(&self,client:&ym_api::YmClient,history:&ym_api::client::experiments_collection::CloudHistory,requested_revision:u64){self.history_reporter.observe(&self.auth,client,history,requested_revision);}
+
+    pub fn history_report_status(&self) -> HistoryReportStatus {
+        self.history_reporter.snapshot(&self.auth)
     }
 
     pub fn app_requests(&self) -> broadcast::Receiver<AppRequest> {
@@ -144,6 +156,7 @@ impl Services {
     /// При выходе: сохранить сессию плеера, остановить mpv, закрыть MPRIS. Блокирует ≤ 2 с.
     pub fn shutdown(&self) {
         self.player.shutdown();
+        if let Some(drain)=&self.reporter {let _=lock(drain).recv_timeout(Duration::from_millis(450));}
         if let Some(stop) = lock(&self.mpris).take() {
             stop.stop(Duration::from_millis(500));
         }

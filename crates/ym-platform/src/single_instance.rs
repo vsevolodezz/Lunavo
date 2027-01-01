@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::PlatformError;
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", all(test, unix)))]
 const REQUEST: &[u8] = b"raise\n";
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", all(test, unix)))]
 const REPLY: &[u8] = b"ok\n";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -62,7 +62,7 @@ impl InstanceListener {
 }
 
 /// Обработать одно подключение: прочитать просьбу, ответить.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", all(test, unix)))]
 async fn serve_client<S>(mut stream: S, tx: mpsc::UnboundedSender<()>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -223,21 +223,26 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-mod imp {
-    use std::path::PathBuf;
+use macos_imp as imp;
 
+// The protocol and stale-socket lock are ordinary Unix operations; exercise them
+// on Linux as well, using a private per-test directory, not the real user socket.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod macos_imp {
+    use std::{fs::{File, OpenOptions, TryLockError}, io, os::unix::fs::{FileTypeExt, OpenOptionsExt}, path::{Path, PathBuf}};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
-
     use crate::PlatformError;
-    use crate::dirs::{APPLICATION, ORGANIZATION};
 
+    #[cfg(target_os = "macos")]
     pub fn socket_path() -> PathBuf {
-        // $TMPDIR на macOS — свой у каждого пользователя
+        use crate::dirs::{APPLICATION, ORGANIZATION};
+        // macOS provides a separate $TMPDIR for each user.
         std::env::temp_dir().join(format!("{ORGANIZATION}-{APPLICATION}.sock"))
     }
 
+    #[cfg(target_os = "macos")]
     pub async fn raise() -> bool {
         match UnixStream::connect(socket_path()).await {
             Ok(stream) => super::send_request(stream).await,
@@ -245,20 +250,47 @@ mod imp {
         }
     }
 
-    pub async fn listen(tx: mpsc::UnboundedSender<()>) -> Result<JoinHandle<()>, PlatformError> {
-        let path = socket_path();
-        if UnixStream::connect(&path).await.is_ok() {
-            return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into());
+    fn owner_lock(socket: &Path) -> io::Result<File> {
+        // Keep the lock filename after shutdown: unlinking a lock inode can split
+        // ownership while another launch is waiting for it. Never truncate it.
+        let path = socket.with_extension("lock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_file() => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "instance lock is not a regular file")),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
-        // сокет от упавшего процесса
-        let _ = std::fs::remove_file(&path);
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(io::Error::from(io::ErrorKind::AddrInUse)),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    async fn listen_at(path: PathBuf, tx: mpsc::UnboundedSender<()>) -> Result<JoinHandle<()>, PlatformError> {
+        // Serialize simultaneous launches before inspecting/removing a stale socket.
+        let lock = owner_lock(&path)?;
+        match UnixStream::connect(&path).await {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AddrInUse).into()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => (),
+            Err(e) => return Err(e.into()),
+        }
+        // Only a refused Unix socket may be stale. Do not remove ordinary files,
+        // directories, symbolic links, or a path whose error was permission denied.
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)?,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "instance socket path is not a socket").into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         let listener = UnixListener::bind(&path)?;
         Ok(tokio::spawn(async move {
+            // File is retained until the listener task exits/gets cancelled.
+            let _lock = lock;
             loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => {
-                        tokio::spawn(super::serve_client(stream, tx.clone()));
-                    }
+                    Ok((stream, _)) => { tokio::spawn(super::serve_client(stream, tx.clone())); }
                     Err(err) => {
                         tracing::warn!("сокет единственного экземпляра закрыт: {err}");
                         return;
@@ -266,6 +298,76 @@ mod imp {
                 }
             }
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn listen(tx: mpsc::UnboundedSender<()>) -> Result<JoinHandle<()>, PlatformError> {
+        listen_at(socket_path(), tx).await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct TestDir(PathBuf);
+        impl TestDir {
+            fn new() -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                loop {
+                    let path = std::env::temp_dir().join(format!("lunavo-instance-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(e) => panic!("test directory: {e}"),
+                    }
+                }
+            }
+            fn socket(&self) -> PathBuf { self.0.join("listener.sock") }
+        }
+        impl Drop for TestDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        #[test]
+        fn lock_serializes_owners_without_unlinking_the_lockfile() {
+            let d = TestDir::new(); let path = d.socket();
+            let owner = owner_lock(&path).unwrap();
+            assert!(matches!(owner_lock(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse));
+            drop(owner);
+            let _next = owner_lock(&path).unwrap();
+            assert!(path.with_extension("lock").is_file());
+        }
+        // Unix socket creation is forbidden by some Linux CI sandboxes. The
+        // actual connection/recovery case is run on the native macOS runner.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn lock_serializes_launches_and_recovers_stale_socket() {
+            let d = TestDir::new(); let path = d.socket();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let task = listen_at(path.clone(), tx.clone()).await.unwrap();
+            // Never replace another instance's socket, even during startup.
+            assert!(matches!(listen_at(path.clone(), tx.clone()).await, Err(PlatformError::Io(e)) if e.kind() == io::ErrorKind::AddrInUse));
+            assert!(super::super::send_request(UnixStream::connect(&path).await.unwrap()).await);
+            assert_eq!(rx.recv().await, Some(()));
+            task.abort(); let _ = task.await;
+            assert!(path.exists()); // a crash may leave this socket behind
+            let next = listen_at(path.clone(), tx).await.unwrap();
+            assert!(super::super::send_request(UnixStream::connect(&path).await.unwrap()).await);
+            assert_eq!(rx.recv().await, Some(()));
+            next.abort(); let _ = next.await;
+        }
+        #[tokio::test]
+        async fn never_unlinks_non_socket_path_or_lock() {
+            use std::io::Write;
+            let d = TestDir::new(); let path = d.socket();
+            std::fs::File::create(&path).unwrap().write_all(b"keep me").unwrap();
+            let (tx, _) = mpsc::unbounded_channel();
+            assert!(listen_at(path.clone(), tx.clone()).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+            let other = d.0.join("other.sock");
+            std::os::unix::fs::symlink(&path, other.with_extension("lock")).unwrap();
+            assert!(listen_at(other, tx).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        }
     }
 }
 

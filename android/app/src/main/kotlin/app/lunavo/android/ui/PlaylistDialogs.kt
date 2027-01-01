@@ -1,5 +1,11 @@
 package app.lunavo.android.ui
 
+import androidx.compose.foundation.border
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.lunavo.android.api.Playlist
 import app.lunavo.android.data.PLAYLIST_NAME_LIMIT
+import app.lunavo.android.data.playlistNameLength
 import app.lunavo.android.data.validPlaylistName
 
 @Composable
@@ -65,25 +72,33 @@ internal fun PlaylistNameField(
     val manager = LocalFocusManager.current
     LaunchedEffect(Unit) { focus.requestFocus() }
     val invalid = name.isNotEmpty() && validPlaylistName(name) == null
-    OutlinedTextField(
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
+    BasicTextField(
         value = name, onValueChange = onName, enabled = enabled, singleLine = true,
-        label = { Text("Название") }, placeholder = { Text("Например, В дорогу") },
-        leadingIcon = { Symbol("queue_music", tint = colors.onSurfaceVariant) },
-        shape = RoundedCornerShape(18.dp), isError = invalid,
-        supportingText = {
-            Text(when {
-                name.trim().length > PLAYLIST_NAME_LIMIT -> "Не более $PLAYLIST_NAME_LIMIT символов"
-                name.trim().isEmpty() && invalid -> "Введите название"
-                invalid -> "Введите название без переносов строк"
-                else -> "${name.trim().length} / $PLAYLIST_NAME_LIMIT"
-            })
-        },
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = {
             if (enabled && validPlaylistName(name) != null) { manager.clearFocus(); onSubmit() }
         }),
-        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = "Название" },
+        decorationBox = { inner ->
+            Box(Modifier.fillMaxWidth().heightIn(min = 42.dp).clip(shape).background(colors.surfaceContainerHigh)
+                .border(1.dp, if (invalid) colors.error else if (focused) colors.primary else colors.outlineVariant, shape)
+                .padding(horizontal = 12.dp, vertical = 7.dp), contentAlignment = Alignment.CenterStart) {
+                if (name.isEmpty()) Text("Например, В дорогу", color = colors.onSurfaceVariant)
+                inner()
+            }
+        },
     )
+    Text(when {
+        playlistNameLength(name) > PLAYLIST_NAME_LIMIT -> "Не более $PLAYLIST_NAME_LIMIT символов"
+        name.trim().isEmpty() && invalid -> "Введите название"
+        invalid -> "Введите название без переносов строк"
+        else -> "${playlistNameLength(name)} / $PLAYLIST_NAME_LIMIT · Публичный плейлист"
+    }, color = if (invalid) colors.error else colors.onSurfaceVariant)
 }
 
 @Composable
@@ -106,6 +121,7 @@ internal fun PlaylistStatus(text: String, busy: Boolean = false, failed: Boolean
 @Composable
 internal fun CreatePlaylistDialog(
     onDismiss: () -> Unit,
+    trackTitle: String? = null,
     create: (String, (String?) -> Unit) -> Unit,
 ) {
     var name by rememberSaveable { mutableStateOf("") }
@@ -123,25 +139,13 @@ internal fun CreatePlaylistDialog(
             if (result == null) onDismiss() else error = result
         }
     }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        icon = { PlaylistBadge("playlist_add") },
-        title = { Text("Новый плейлист", fontWeight = FontWeight.SemiBold) },
-        text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Соберите музыку в отдельную подборку. Треки можно добавить в любое время.",
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                PlaylistNameField(name, { name = it; error = "" }, !busy, ::submit)
-                if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
-            }
-        },
-        confirmButton = { Button(onClick = ::submit, enabled = !busy && validPlaylistName(name) != null, modifier = Modifier.heightIn(min = 48.dp)) {
-            if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            else Text("Создать")
-        } },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("Отмена") } },
-        shape = RoundedCornerShape(28.dp), containerColor = colors.surfaceContainerHigh,
-    )
+    LunavoDialog("Новый плейлист", "Создать", ::submit, onDismiss,
+        enabled = validPlaylistName(name) != null, busy = busy) {
+        Text(trackTitle?.let { "Создадим плейлист и добавим «$it»." } ?: "Создайте плейлист и добавляйте любимые треки.")
+        Text("Название")
+        PlaylistNameField(name, { name = it; error = "" }, !busy, ::submit)
+        if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
+    }
 }
 
 @Composable
@@ -153,39 +157,13 @@ internal fun DeletePlaylistDialog(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        icon = { PlaylistBadge("delete_outline", destructive = true) },
-        title = { Text("Удалить плейлист?", fontWeight = FontWeight.SemiBold) },
-        text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(colors.surfaceContainer)
-                    .padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    RoundedArtwork(playlist.cover(200), Modifier.size(48.dp), corner = 12.dp, placeholder = "queue_music")
-                    Column(Modifier.weight(1f)) {
-                        Text(playlist.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(tracksCount(playlist.trackCount), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    }
-                }
-                Text("Плейлист исчезнет из коллекции. Отдельные треки, скачанные записи и отметки «Мне нравится» останутся.",
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                Text("Это действие нельзя отменить.", color = colors.error, style = MaterialTheme.typography.bodyMedium)
-                if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                if (!busy) {
-                    busy = true; error = ""
-                    delete { result -> busy = false; if (result == null) onDismiss() else error = result }
-                }
-            }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)) {
-                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                else Text("Удалить")
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("Отмена") } },
-        shape = RoundedCornerShape(28.dp), containerColor = colors.surfaceContainerHigh,
-    )
+    LunavoDialog("Удалить плейлист?", "Удалить", onConfirm = {
+        if (!busy) {
+            busy = true; error = ""
+            delete { result -> busy = false; if (result == null) onDismiss() else error = result }
+        }
+    }, onDismiss = onDismiss, destructive = true, busy = busy) {
+        Text("«${playlist.title}» (треков: ${playlist.trackCount.coerceAtLeast(0)}) будет удалён из аккаунта. Отменить удаление нельзя.")
+        if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
+    }
 }

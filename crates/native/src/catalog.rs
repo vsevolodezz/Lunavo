@@ -41,13 +41,38 @@ impl TrackRow {
         child
     }
 }
+fn same_catalog_scope(a:Option<&(ym_api::YmClient,i64)>,b:Option<&(ym_api::YmClient,i64)>)->bool{
+    match (a,b){(Some((c,u)),Some((d,v)))=>u==v&&c.same_session(d),(None,None)=>true,_=>false}
+}
 impl App {
+    fn sync_catalog_scope(&mut self){
+        if self.smoke{return;}
+        let now=self.s.auth.session().map(|(client,account)|(client,account.uid));
+        if same_catalog_scope(self.catalog.scope.as_ref(),now.as_ref()){return;}
+        self.clear_account_views(now);
+    }
+    pub(super) fn clear_account_views(&mut self,scope:Option<(ym_api::YmClient,i64)>){
+        self.catalog=Catalog{scope,..Default::default()};
+        self.likes=None;
+        self.playlist=None;
+        self.experimental=Default::default();
+        self.artist_taste=Default::default();
+        self.toast=None;
+        self.dock=None;
+        // Back navigation must not restore private catalog/list snapshots from
+        // a previous account or token session.
+        self.history.clear();
+        if matches!(self.page,Page::Detail|Page::Playlist(_)){self.page=Page::Wave;}
+    }
     fn fetch(
         &mut self,
         detail: bool,
         task: impl Future<Output = Result<Listing, ServiceError>> + Send + 'static,
     ) {
+        self.sync_catalog_scope();
         let (tx, rx) = mpsc::channel();
+        let scope=self.catalog.scope.clone();
+        let auth=self.s.auth.clone();
         if detail {
             self.go(Page::Detail);
             self.catalog.detail = Arc::default();
@@ -58,18 +83,18 @@ impl App {
         self.catalog.pending = Some((detail, rx));
         self.catalog.error.clear();
         tokio::spawn(async move {
-            let _ = tx.send(
-                task.await
-                    .map(|mut page| {
-                        page.items.tracks.retain(|t| !t.blocked());
-                        if matches!(&page.items.best,Some(ym_services::SearchBest::Track(t)) if t.blocked()){page.items.best=None;}
-                        page
-                    })
-                    .map_err(|e| e.to_string()),
-            );
+            let current=||auth.session().is_some_and(|(live,account)|scope.as_ref().is_some_and(|(client,uid)|*uid==account.uid&&live.same_session(client)));
+            if !current(){let _=tx.send(Err("Войдите в аккаунт".into()));return;}
+            let result=task.await.map(|mut page|{
+                page.items.tracks.retain(|t| !t.blocked());
+                if matches!(&page.items.best,Some(ym_services::SearchBest::Track(t)) if t.blocked()){page.items.best=None;}
+                page
+            }).map_err(|e|e.to_string());
+            if current(){let _=tx.send(result);}
         });
     }
     pub fn poll(&mut self) {
+        self.sync_catalog_scope();
         if let Some((detail, rx)) = &self.catalog.pending {
             let detail = *detail;
             let result = match rx.try_recv() {
@@ -118,6 +143,7 @@ impl App {
                     clock(a.info.duration_ms)
                 ),
                 cover: item.cover,
+                favorite:Some((ym_api::client::experiments_collection::FavoriteKind::Album,item.album_id)),
                 items: SearchResults {
                     tracks: a.tracks,
                     ..Default::default()
@@ -137,6 +163,7 @@ impl App {
                     a.info.listeners, a.info.item.genres
                 ),
                 cover: a.info.item.cover,
+                favorite:Some((ym_api::client::experiments_collection::FavoriteKind::Artist,a.info.item.artist_id)),
                 items: SearchResults {
                     tracks: a.popular,
                     artists: a.similar,
@@ -145,6 +172,41 @@ impl App {
                 },
             })
         })
+    }
+    // These are catalog GETs only; opening the browser does not touch the player.
+    pub(super) fn similar_to(&mut self, track: &TrackItem) {
+        let Some((track_id,_))=ym_api::items::catalog_identity(track) else{return};
+        let Some((client,account))=self.s.auth.session() else{return};
+        let auth=self.s.auth.clone();let id=track_id.to_owned();let title=track.title.clone();
+        self.fetch(true,async move{
+            let mut tracks=client.similar_tracks(&id).await?;
+            if !auth.session().is_some_and(|(c,a)|a.uid==account.uid&&c.same_session(&client)){return Err(ServiceError::NotSignedIn);}
+            tracks.retain(|t|t.available&&!t.blocked()&&ym_api::items::catalog_identity(t).is_some_and(|(tid,_)|tid!=id));
+            Ok(Listing{title:format!("Похожие треки · {title}"),
+                subtitle:if tracks.is_empty(){"Похожие треки не найдены.".into()}else{"Похожие треки".into()},
+                items:SearchResults{tracks,..Default::default()},..Default::default()})
+        });
+    }
+    pub(super) fn similar_artist(&mut self,id:&str,name:&str) {
+        if !artist_actions::valid_artist_id(id){return;}
+        let Some((client,account))=self.s.auth.session() else{return};
+        let auth=self.s.auth.clone();let id=id.to_owned();let name=name.to_owned();
+        self.fetch(true,async move{
+            let mut artists=client.similar_artists(&id).await?;
+            if !auth.session().is_some_and(|(c,a)|a.uid==account.uid&&c.same_session(&client)){return Err(ServiceError::NotSignedIn);}
+            artists.retain(|a|!a.name.trim().is_empty()&&a.artist_id!=id);
+            Ok(Listing{title:format!("Похожие исполнители · {name}"),
+                subtitle:if artists.is_empty(){"Похожие исполнители не найдены.".into()}else{"Похожие исполнители".into()},
+                items:SearchResults{artists,..Default::default()},..Default::default()})
+        });
+    }
+    pub(super) fn artist_card(&mut self,ui:&mut Ui,a:&ym_api::ArtistItem)->bool{
+        ui.vertical(|ui|{
+            let clicked=self.card(ui,&a.name,&a.cover,"Исполнитель");
+            ui.menu_button(symbol("more_horiz",20.),|ui|self.artist_actions(ui,&a.artist_id,&a.name))
+                .response.on_hover_text("Действия с исполнителем");
+            clicked
+        }).inner
     }
     pub fn context(&mut self, ui: &mut Ui, t: &TrackItem) {
         self.track_context(ui, t, None);
@@ -190,12 +252,13 @@ impl App {
                     .play_station(format!("artist:{}", artist.id), artist.name.clone());
                 ui.close_menu()
             }
+            ui.menu_button(format!("Рекомендации · {}",artist.name),|ui|self.artist_actions(ui,&artist.id,&artist.name));
         }
         if !t.album_id.is_empty() && ui.button("Открыть альбом").clicked() {
             self.album(t.album_id.clone());
             ui.close_menu()
         }
-        if ui.add_enabled(!t.blocked() && !t.track_id.is_empty() && s.auth.account().is_some(),
+        if ui.add_enabled(!t.blocked()&&ym_api::items::catalog_identity(t).is_some_and(|(_,album)|album.is_some())&&s.auth.account().is_some(),
             Button::new("Добавить в плейлист…")).clicked()
         {
             self.open_choose_playlist(t.clone());
@@ -231,6 +294,9 @@ impl App {
                 );
             }
         });
+        if ui.add_enabled(ym_api::items::catalog_identity(t).is_some()&&s.auth.account().is_some(),Button::new("Похожие треки")).clicked(){
+            self.similar_to(t);ui.close_menu();
+        }
         ui.separator();
         if ui.button("Открыть очередь").clicked() {
             if self.dock != Some(Page::Queue) {
@@ -260,20 +326,26 @@ impl App {
         } else {
             "list-filter"
         });
-        let mut context = PlayContext::new("track", "desktop");
+        use ym_api::items::contexts;
+        let pair=match page{Page::Likes=>contexts::LIKED,Page::Playlist(_)=>contexts::PLAYLIST,Page::Search=>contexts::SEARCH,Page::Detail=>match self.catalog.detail.favorite.as_ref().map(|(kind,_)|kind){Some(ym_api::client::experiments_collection::FavoriteKind::Album)=>contexts::ALBUM,Some(ym_api::client::experiments_collection::FavoriteKind::Artist)=>contexts::ARTIST,_=>("track",contexts::DEFAULT_FROM)},_=>("track",contexts::DEFAULT_FROM)};
+        let mut context=PlayContext::new(pair.0,pair.1);
         if let Page::Playlist(k) = page {
             context.kind = "playlist".into();
             context.playlist_id = Some(k.id())
         }
+        if tracks.is_empty() && page==Page::Likes {
+            let total=s.library.liked_total();
+            if total>0 { ui.weak(format!("Треков · {total}")); }
+        }
         if !tracks.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.weak(format!("Треков · {}", tracks.len()));
+                ui.weak(format!("Треков · {}", if page==Page::Likes {s.library.liked_total()} else {tracks.len()}));
                 if self.catalog.filter.is_none() && icon(ui, "search", "Найти в списке")
                 {
                     self.catalog.filter = Some(String::new());
                     ui.memory_mut(|m| m.request_focus(filter_id));
                 }
-                if page != Page::Queue && ui.button("Вперемешку").clicked() {
+                if page != Page::Queue && ui.add_enabled(page!=Page::Likes || tracks.iter().any(|t|t.available),Button::new("Вперемешку")).clicked() {
                     s.player.shuffle_from(tracks.to_vec(), context.clone());
                 }
             });
@@ -341,6 +413,14 @@ impl App {
                         .max_rect(row_rect).layout(Layout::top_down(Align::Min)), |ui| {
                         // Reserve precisely one row in the scroll area's virtual grid.
                         ui.set_min_size(size);
+                        if page == Page::Likes && !t.available {
+                            // This row is information only: no cover/links, menus, or queue hitboxes.
+                            ui.add_space(8.);
+                            ui.add(Label::new(RichText::new(&t.title).color(self.p.muted)).truncate());
+                            let detail=if t.artists.trim().is_empty() {"Недоступен".to_owned()} else {format!("{} · Недоступен", t.artists)};
+                            ui.add(Label::new(RichText::new(detail).size(13.).color(self.p.muted)).truncate());
+                            return;
+                        }
                         let row = TrackRow::new(row_rect);
                         ui.painter().rect_filled(
                             row_rect, ROW_RADIUS,
@@ -426,9 +506,13 @@ impl App {
             Page::Likes => {
                 ui.horizontal_wrapped(|ui| {
                     ui.heading("Мне нравится");
+                    if ui.button("Альбомы и исполнители").clicked(){self.open_experiment(experiments::Tab::Favorites);}
+                    if ui.button("Не рекомендовать исполнителей").clicked(){self.open_experiment(experiments::Tab::ArtistDislikes);}
+                    if ui.button("Обновить коллекцию").clicked(){s.library.refresh();}
                     if ui.ctx().screen_rect().width() < 880. && ui.button("Плейлисты…").clicked() {
                         self.open_browse_playlists();
                     }
+                    if ui.button("Сохранённые файлы").clicked(){self.open_experiment(experiments::Tab::SavedFiles);}
                 });
                 if s.auth.account().is_none() {
                     ui.add_space(16.);
@@ -444,17 +528,13 @@ impl App {
                 }
                 let likes = self
                     .likes
-                    .get_or_insert_with(|| {
-                        Arc::new(
-                            s.library
-                                .liked()
-                                .into_iter()
-                                .filter(|t| !t.blocked())
-                                .collect(),
-                        )
-                    })
+                    // Explicit account likes are not a recommendation feed. The
+                    // hard-coded feed artist filter must not hide collection members.
+                    .get_or_insert_with(|| Arc::new(s.library.liked()))
                     .clone();
-                if likes.is_empty() && !s.library.liked_loading() && s.library.error_text().is_empty() {
+                let notice=s.library.liked_notice();
+                if let Some(text)=&notice { ui.weak(text); }
+                if likes.is_empty() && notice.is_none() && !s.library.liked_loading() && s.library.error_text().is_empty() {
                     ui.add_space(16.);
                     ui.weak("Здесь появятся треки, которым вы поставите отметку «Нравится»." );
                 } else {
@@ -465,11 +545,12 @@ impl App {
             Page::Playlist(k) => {
                 let title = s.library.playlists().into_iter()
                     .find(|x| x.uid == k.uid && x.kind == k.kind)
-                    .map(|p| p.title).unwrap_or_else(|| "Плейлист".into());
-                if playlist_heading(ui, self.p, &title, s.library.can_edit_playlist(k))
+                    .map(|p| p.title).unwrap_or_else(|| if self.smoke{"Тестовый плейлист".into()}else{"Плейлист".into()});
+                if playlist_heading(ui, self.p, &title, s.library.can_delete_playlist(k))
                     .is_some_and(|r| r.clicked()) {
                     self.open_delete_playlist(k);
                 }
+                self.playlist_actions(ui,k);
                 if self.playlist.as_ref().is_none_or(|(id, _)| *id != k) {
                     self.playlist = s.library.playlist_tracks(k).map(|mut list| {
                         list.retain(|t| !t.blocked());
@@ -667,6 +748,9 @@ impl App {
                         })
                         .inner
                     });
+                if let SearchBest::Artist(a)=best {
+                    ui.menu_button("Действия с исполнителем",|ui|self.artist_actions(ui,&a.artist_id,&a.name));
+                }
                 if card.inner || card.response.interact(Sense::click()).clicked() {
                     match best {
                         SearchBest::Album(a) => self.album(a.album_id.clone()),
@@ -696,21 +780,30 @@ impl App {
                     ui.heading(&page.title);
                     ui.label(&page.subtitle);
                     if !r.tracks.is_empty() && ui.button("Слушать").clicked() {
-                        s.player.play_items(
-                            r.tracks.clone(),
-                            0,
-                            PlayContext::new("album", "desktop"),
-                            None,
-                        )
+                        use ym_api::items::contexts;
+                        let pair=match page.favorite.as_ref().map(|(kind,_)|kind){
+                            Some(ym_api::client::experiments_collection::FavoriteKind::Album)=>contexts::ALBUM,
+                            Some(ym_api::client::experiments_collection::FavoriteKind::Artist)=>contexts::ARTIST,
+                            _=>("track",contexts::DEFAULT_FROM),
+                        };
+                        s.player.play_items(r.tracks.clone(),0,PlayContext::new(pair.0,pair.1),None)
                     }
                 });
+            });
+        }
+        if let Some((kind,id))=&page.favorite {
+            ui.horizontal_wrapped(|ui|{
+                self.favorite_controls(ui,*kind,id);
+                if *kind==ym_api::client::experiments_collection::FavoriteKind::Artist {
+                    ui.menu_button("Действия с исполнителем",|ui|self.artist_actions(ui,id,&page.title));
+                }
             });
         }
         if !r.albums.is_empty() || !r.artists.is_empty() || !r.playlists.is_empty() {
             ScrollArea::horizontal().id_salt("cards").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for artist in &r.artists {
-                        if self.card(ui, &artist.name, &artist.cover, "Исполнитель") {
+                        if self.artist_card(ui, artist) {
                             self.artist(artist.artist_id.clone())
                         }
                     }
@@ -734,7 +827,7 @@ impl App {
         }
         self.tracks(ui, &r.tracks, now);
     }
-    fn card(&mut self, ui: &mut Ui, title: &str, cover: &str, subtitle: &str) -> bool {
+    pub(super) fn card(&mut self, ui: &mut Ui, title: &str, cover: &str, subtitle: &str) -> bool {
         Frame::new()
             .fill(self.p.panel)
             .corner_radius(CARD_RADIUS)
@@ -826,4 +919,17 @@ fn track_row_children_do_not_change_parent_height_or_right_edge() {
             });
         });
     }
+}
+
+#[test]
+fn catalog_scope_distinguishes_reauth_and_account_changes(){
+    let client=ym_api::YmClient::new(Some("fixture-a".into())).unwrap();
+    let same=(client.clone(),12);
+    let initial=(client.clone(),12);
+    let other_uid=(client,13);
+    let reauth=(ym_api::YmClient::new(Some("fixture-a".into())).unwrap(),12);
+    assert!(same_catalog_scope(Some(&initial),Some(&same)));
+    assert!(!same_catalog_scope(Some(&initial),Some(&other_uid)));
+    assert!(!same_catalog_scope(Some(&initial),Some(&reauth)));
+    assert!(!same_catalog_scope(Some(&initial),None));
 }

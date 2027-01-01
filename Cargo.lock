@@ -2131,9 +2131,11 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lunavo"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
+ "arboard",
+ "dispatch2",
  "eframe",
  "global-hotkey",
  "image",
@@ -4701,7 +4703,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "ym-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -4721,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "ym-lyrics"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes 0.8.4",
  "ecb",
@@ -4741,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "ym-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "dirs",
  "keyring",
@@ -4759,7 +4761,7 @@ dependencies = [
 
 [[package]]
 name = "ym-player"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fastrand",
  "futures",
@@ -4779,7 +4781,7 @@ dependencies = [
 
 [[package]]
 name = "ym-services"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4799,7 +4801,7 @@ dependencies = [
 
 [[package]]
 name = "ym-theme"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "image",
  "material-colors",

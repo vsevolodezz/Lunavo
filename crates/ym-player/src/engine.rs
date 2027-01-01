@@ -17,8 +17,22 @@ use crate::state::{PlayerState, Previous};
 use crate::{
     AUTOSAVE_MS, FADE_STEP_MS, FEED_AHEAD, FeederId, POSITION_POLL_MS, PREFETCH_DELAY_MS, PlayerConfig, PlayerError,
     PlayerEvent, PlayerSnapshot, PlayerSubscription, Quality, QueueChange, Repeat, SAVE_DEBOUNCE_MS, StreamInfo,
-    StreamResolver, TrackEnded, TrackStarted, codec_label, level_from_db, mpv_volume,
+    StreamResolver, HeardStart, TrackEnded, TrackStarted, codec_label, level_from_db, mpv_volume,
 };
+
+// The feed's fixed artist-name exclusion is not an account preference.
+fn queue_member(track: &TrackItem, context: &PlayContext) -> bool {
+    if (context.kind.as_str(),context.from.as_str())==ym_api::items::contexts::LIKED {
+        track.available
+    } else { !track.blocked() }
+}
+
+fn selected_queue(mut items: Vec<TrackItem>, row: usize, ctx: &PlayContext) -> Option<(Vec<TrackItem>,usize)> {
+    if !queue_member(items.get(row)?,ctx) { return None; }
+    let index=items[..row].iter().filter(|t|queue_member(t,ctx)).count();
+    items.retain(|t|queue_member(t,ctx));
+    Some((items,index))
+}
 
 /// Команды актора (внутреннее; публичный API — методы PlayerHandle).
 #[derive(Debug)]
@@ -33,6 +47,7 @@ pub(crate) enum Command {
     Play,
     Pause,
     Stop,
+    ClearPrivateRoom,
     Next,
     Previous,
     Seek(f64),
@@ -111,6 +126,11 @@ impl PlayerHandle {
             next_ready: None,
             last_time: None,
             track_live: false,
+            audible: false,
+            heard_start:None,
+            selected_at: std::time::Instant::now(),
+            track_context: PlayContext::default(),
+            position_epoch: 0,
             cur: 0,
             has_second: false,
             fade: None,
@@ -200,6 +220,8 @@ impl PlayerHandle {
     pub fn stop(&self) {
         self.send(Command::Stop);
     }
+
+    pub fn clear_private_room(&self) { self.send(Command::ClearPrivateRoom); }
 
     pub fn next(&self) {
         self.send(Command::Next);
@@ -291,7 +313,7 @@ struct Shared {
 enum Msg {
     Mpv(usize, MpvEvent),
     Level(usize, f64),
-    Time { token: u64, seconds: Option<f64> },
+    Time { token: u64, position_epoch: u64, seconds: Option<f64> },
     Resolved { token: u64, target: Target, result: Result<StreamInfo, String> },
     Cover { seq: u64, file: CoverFile, preference: u8 },
     PrefetchTimer(u64),
@@ -527,6 +549,11 @@ struct Actor {
     last_time: Option<f64>,
     /// TrackStarted отправлен, TrackEnded — ещё нет
     track_live: bool,
+    audible: bool,
+    heard_start:Option<HeardStart>,
+    selected_at: std::time::Instant,
+    track_context: PlayContext,
+    position_epoch: u64,
     /// главный экземпляр mpv (второй — для плавного перехода)
     cur: usize,
     has_second: bool,
@@ -571,6 +598,16 @@ fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
 }
 
+fn heard_delta(last:Option<f64>,seconds:f64)->f64 {
+    let delta=last.map_or(0.,|last|seconds-last);
+    if delta>0. && delta<1. {delta}else{0.}
+}
+
+#[test]
+fn heard_progress_excludes_seek_jumps_and_reset(){
+    assert_eq!(heard_delta(None,100.),0.);assert_eq!(heard_delta(Some(100.),110.),0.);assert_eq!(heard_delta(Some(100.),1.),0.);assert!((heard_delta(Some(10.),10.25)-0.25).abs()<0.0001);
+}
+
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
@@ -601,6 +638,8 @@ impl Actor {
 
     fn shutdown(&mut self, done: std::sync::mpsc::Sender<()>) {
         if let Some(job) = self.cover_job.take() { job.abort(); }
+        self.end_current(false);
+        self.emit(PlayerEvent::PlaybackShutdown);
         self.save_session(true);
         self.cmd.shutdown(done);
     }
@@ -654,7 +693,8 @@ impl Actor {
     fn command(&mut self, command: Command) {
         match command {
             Command::PlayItems { items, row, context, feeder } => self.play_items(items, row, context, feeder),
-            Command::ShuffleFrom { items, context } => {
+            Command::ShuffleFrom { mut items, context } => {
+                items.retain(|t|queue_member(t,&context));
                 if items.is_empty() {
                     return;
                 }
@@ -715,6 +755,7 @@ impl Actor {
                 self.cmd.on(self.cur, |m| m.set_property_flag("pause", true));
             }
             Command::Stop => {
+                self.end_current(false);
                 self.load_token += 1;
                 self.resolving_play = None;
                 self.waiting_at_end = false;
@@ -724,6 +765,19 @@ impl Actor {
                 self.snap.buffering = false;
                 self.cmd.on(self.cur, |m| m.command(&["stop"]));
                 self.publish();
+            }
+            Command::ClearPrivateRoom => {
+                // A late exit must never stop an unrelated normal queue.
+                if self.state.context.from != ym_api::items::contexts::PRIVATE_ROOM_FROM { return; }
+                self.command(Command::Stop);
+                if let Some(job)=self.cover_job.take(){job.abort();}
+                self.state.queue.clear();self.state.order.clear();self.state.pos=None;
+                self.state.feeder=None;self.state.context=PlayContext::default();
+                self.snap.track=None;self.snap.attempt=self.snap.attempt.wrapping_add(1);
+                self.snap.playing=false;self.snap.cover_file.clear();self.snap.codec.clear();
+                self.snap.position_ms=0;self.snap.duration_ms=0;self.snap.played_seconds=0.;self.snap.error_text.clear();
+                self.queue_changed(QueueChange::Reset(Arc::default()));
+                self.emit(PlayerEvent::QueueChanged);self.emit(PlayerEvent::TrackChanged);
             }
             Command::Next => self.next(),
             Command::Previous => match self.state.previous(self.snap.position_ms) {
@@ -810,15 +864,11 @@ impl Actor {
     }
 
     fn play_items(&mut self, items: Vec<TrackItem>, row: usize, context: PlayContext, feeder: Option<FeederId>) {
-        if items.is_empty() || row >= items.len() {
-            return;
-        }
-        let mut items = items;
-        let row = items[..row].iter().filter(|t| !t.blocked()).count();
-        items.retain(|t| !t.blocked());
-        if items.is_empty() { return; }
-        let row = row.min(items.len() - 1);
+        let Some((items,row))=selected_queue(items,row,&context) else {return;};
         if context.kind == "wave" && !self.state.is_wave() { self.set_repeat(Repeat::Off); }
+        // End the old attempt while its original queue/context is still authoritative.
+        self.end_current(false);
+        self.snap.played_seconds = 0.;
         self.state.context = context;
         self.state.normalize_wave_repeat();
         self.state.feeder = feeder;
@@ -883,6 +933,8 @@ impl Actor {
         if self.resume_ms > 0 && self.idle_active {
             self.resume_ms = ms;
         }
+        self.last_time = None;
+        self.position_epoch = self.position_epoch.wrapping_add(1);
         self.snap.position_ms = ms;
         self.emit(PlayerEvent::PositionChanged);
     }
@@ -1108,7 +1160,11 @@ impl Actor {
         self.emit(PlayerEvent::TrackChanged);
         self.emit(PlayerEvent::PositionChanged);
         self.track_live = true;
-        let started = TrackStarted { track, context: self.state.context.clone() };
+        self.audible = false;
+        self.heard_start=None;
+        self.selected_at = std::time::Instant::now();
+        self.track_context = self.state.context.clone();
+        let started = TrackStarted { attempt: self.snap.attempt, selected_at:self.selected_at, catalog: false, heard_start:None, track, context: self.track_context.clone() };
         self.emit(PlayerEvent::TrackStarted(started));
         self.feed();
     }
@@ -1124,13 +1180,14 @@ impl Actor {
             return;
         };
         let end = self.snap.position_ms as f64 / 1000.0;
-        let duration = self.snap.duration_ms as f64 / 1000.0;
         let ended = TrackEnded {
+            attempt: self.snap.attempt,
             track,
-            context: self.state.context.clone(),
-            played: round1(self.snap.played_seconds),
+            context: self.track_context.clone(),
+            played: self.snap.played_seconds, // Let the reporter quantize measured time without rounding up.
             end: round1(end),
-            natural: natural || (duration > 0.0 && end >= duration - 3.0),
+            duration_seconds:self.snap.duration_ms.max(0) as f64/1000.,
+            natural,
         };
         self.emit(PlayerEvent::TrackEnded(ended));
     }
@@ -1156,8 +1213,8 @@ impl Actor {
                     self.emit(PlayerEvent::LevelChanged);
                 }
             }
-            Msg::Time { token, seconds } => {
-                if token == self.load_token && self.resolving_play.is_none() { self.on_time(seconds); }
+            Msg::Time { token, position_epoch, seconds } => {
+                if token == self.load_token && position_epoch == self.position_epoch && self.resolving_play.is_none() { self.on_time(seconds); }
             }
             Msg::Resolved { token, target, result } => self.on_resolved(token, target, result),
             Msg::Cover { seq, file, preference } => {
@@ -1187,14 +1244,17 @@ impl Actor {
                 }
                 "idle-active" => {
                     self.idle_active = value.as_flag().unwrap_or(false);
-                    if self.idle_active && self.track_live && self.snap.played_seconds > 0.0 {
-                        self.end_current(false); // очередь доиграла до конца
-                    }
                     self.update_playing();
+                    if self.idle_active && self.track_live && self.resolving_play.is_none() && self.snap.played_seconds > 0.0 {
+                        // A gapless EOF event may belong to the previous mpv item; idle is definitive.
+                        let natural=self.snap.duration_ms>0&&self.snap.position_ms>=self.snap.duration_ms-1000;
+                        self.end_current(natural);
+                    }
                 }
                 "paused-for-cache" => {
                     let buffering = self.resolving_play.is_none() && value.as_flag().unwrap_or(false);
                     if buffering != self.snap.buffering {
+                        self.last_time = None;
                         self.snap.buffering = buffering;
                         self.emit(PlayerEvent::StateChanged);
                     }
@@ -1219,6 +1279,7 @@ impl Actor {
         if playing == self.snap.playing {
             return;
         }
+        self.last_time = None;
         self.snap.playing = playing;
         self.emit(PlayerEvent::StateChanged);
         let now = Instant::now();
@@ -1235,27 +1296,35 @@ impl Actor {
 
     fn poll_time(&self) {
         if self.resolving_play.is_some() { return; }
-        let (i, token, tx) = (self.cur, self.load_token, self.msgs.clone());
+        let (i, token, position_epoch, tx) = (self.cur, self.load_token, self.position_epoch, self.msgs.clone());
         self.cmd.run(move |pool| {
             let seconds = pool.get(i).and_then(|m| m.get_property_f64("time-pos"));
-            let _ = tx.send(Msg::Time { token, seconds });
+            let _ = tx.send(Msg::Time { token, position_epoch, seconds });
         });
     }
 
     fn on_time(&mut self, seconds: Option<f64>) {
-        let Some(seconds) = seconds else {
-            return;
-        };
+        let Some(seconds) = seconds.filter(|s| s.is_finite() && *s >= 0.) else { return; };
         let last = self.last_time.replace(seconds);
-        // перемотка не считается прослушиванием
-        if let Some(last) = last
-            && 0.0 < seconds - last
-            && seconds - last < 1.0
-        {
-            self.snap.played_seconds += seconds - last;
+        if self.track_live && self.snap.playing && !self.snap.buffering {
+            let delta=heard_delta(last,seconds);
+            if delta>0.&&self.heard_start.is_none(){
+                // Actual first measured interval, even when resuming or seeking
+                // before audible notification. Never infer position from elapsed time.
+                self.heard_start=last.map(|start|HeardStart{position_seconds:start,timestamp:ym_api::utc_now_iso(),duration_seconds:self.snap.duration_ms.max(0) as f64/1000.});
+            }
+            self.snap.played_seconds += delta;
         }
         self.snap.position_ms = (seconds * 1000.0) as i64;
         self.emit(PlayerEvent::PositionChanged);
+        if !self.audible && self.track_live && self.snap.played_seconds >= 1.0 {
+            self.audible = true;
+            if let Some(track)=self.snap.track.clone(){
+                let catalog = !self.snap.codec.is_empty() && !matches!(self.snap.codec.as_str(), "S3" | "LOCAL");
+                let heard_start=self.heard_start.clone().map(|mut evidence|{evidence.duration_seconds=self.snap.duration_ms.max(0) as f64/1000.;evidence});
+                self.emit(PlayerEvent::TrackAudible(TrackStarted {attempt:self.snap.attempt,selected_at:self.selected_at,catalog,heard_start,track,context:self.track_context.clone()}));
+            }
+        }
         // плавный переход: за crossfade секунд до конца
         let cf = self.crossfade_s;
         if cf > 0
@@ -1286,7 +1355,7 @@ impl Actor {
         self.emit(PlayerEvent::QueueChanged);
         if let Some(track) = self.state.current_track().cloned() {
             let cover = track.cover.clone();
-            self.set_track(track, false);
+            self.set_track(track, true);
             self.fetch_cover(cover);
         }
         self.prefetch_next(false);
@@ -1295,6 +1364,7 @@ impl Actor {
     fn on_end_file(&mut self, reason: i32) {
         self.update_playing();
         if self.resolving_play.is_some() { return; }
+        if reason == 4 { self.end_current(false); }
         self.waiting_at_end = reason == 0 && self.state.next_pos(false).is_none();
         if self.waiting_at_end { self.feed(); }
         // Short tracks can finish before the gapless prefetch timer even fires.
@@ -1484,7 +1554,7 @@ impl Actor {
         let mut remap = Vec::new();
         let mut kept = 0;
         data.items.retain(|t| {
-            let keep = !t.blocked();
+            let keep = queue_member(t,&data.context);
             remap.push(keep.then_some(kept));
             kept += usize::from(keep);
             keep
@@ -1770,4 +1840,19 @@ mod tests {
         assert_eq!(again.path, files[1].path);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+
+#[test]
+fn explicit_likes_keep_feed_filtered_artist_and_never_redirect_selection() {
+    let artists=|id:&str,artists:&str,available|TrackItem{track_id:id.into(),artists:artists.into(),available,..Default::default()};
+    let items=vec![artists("1","SHAMAN",true),artists("2","Fixture",true),artists("3","Fixture",false)];
+    let (a,b)=ym_api::items::contexts::LIKED;
+    let likes=PlayContext::new(a,b);
+    let (queue, index)=selected_queue(items.clone(),0,&likes).unwrap();
+    assert_eq!(queue.len(),2); assert_eq!(queue[index].track_id,"1");
+    assert!(selected_queue(items.clone(),2,&likes).is_none());
+    assert!(selected_queue(items.clone(),0,&PlayContext::default()).is_none());
+    let (queue,index)=selected_queue(items,1,&PlayContext::default()).unwrap();
+    assert_eq!(queue[index].track_id,"2");
 }

@@ -1,5 +1,6 @@
 package app.lunavo.android.ui
 
+import app.lunavo.android.api.catalogId
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -112,7 +113,7 @@ fun TrackMenuSheet(track: Track, app: App, state: PlayerState, actions: TrackMen
         mutate { failure ->
             busy = false
             if (failure == null) {
-                scope.launch { sheet.hide() }.invokeOnCompletion { onDismiss() }
+                onDismiss()
             } else mutationError = failure
         }
     }
@@ -123,6 +124,25 @@ fun TrackMenuSheet(track: Track, app: App, state: PlayerState, actions: TrackMen
             onDismiss()
             then()
         }
+    }
+
+    if (page == "playlists") {
+        LunavoDialog("Добавить в плейлист", "+  Создать плейлист", { mutationError = ""; page = "new" },
+            onDismiss = onDismiss, cancel = "Закрыть", busy = busy) {
+            Text("Выберите плейлист для «${track.title}».")
+            Playlists(app, busy, mutationError) { playlist -> submit { done -> library.addToPlaylist(track, playlist, done) } }
+        }
+        return
+    }
+
+    if (page == "new") {
+        CreatePlaylistDialog(onDismiss = { page = "playlists" }, trackTitle = track.title) { name, done ->
+            library.createPlaylist(name, track) { error ->
+                done(error)
+                if (error == null) onDismiss()
+            }
+        }
+        return
     }
 
     ModalBottomSheet(
@@ -160,13 +180,13 @@ fun TrackMenuSheet(track: Track, app: App, state: PlayerState, actions: TrackMen
                 Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     when (shown) {
                         "" -> Main(track, app, state, onPage = { page = it }, close = ::close, actions = actions)
-                        "playlists" -> Playlists(app, busy, mutationError,
-                            onBack = { mutationError = ""; page = "" },
-                            onNew = { mutationError = ""; page = "new" },
-                            onChoose = { playlist -> submit { done -> library.addToPlaylist(track, playlist, done) } })
-                        "new" -> NewPlaylist(busy, mutationError,
-                            onBack = { mutationError = ""; page = "playlists" }) { title ->
-                            submit { done -> library.createPlaylist(title, track, done) }
+                        "similar-choose", "exclude-choose" -> {
+                            Back("Выберите исполнителя", onBack = { page = "" })
+                            Group { track.artistRefs.filter { catalogId(it.id) }.forEach { artist ->
+                                Item("person", artist.name, Place.Single) {
+                                    close { actions.openPage((if (shown == "similar-choose") "similar-artists:" else "exclude-artist:") + artist.id) }
+                                }
+                            } }
                         }
                         "artists" -> {
                             Back("Исполнители", onBack = { page = "" })
@@ -220,6 +240,18 @@ private fun ColumnScope.Main(
         Item("queue_music", "Открыть очередь", if (current) Place.Middle else Place.First, enabled = state.track != null) { close(actions.openQueue) }
         Item("tune", "Настройки звука", Place.Last) { close(actions.openSettings) }
     }
+    val choices = track.artistRefs.filter { catalogId(it.id) }
+    Group {
+        Item("music_note", "Похожие треки", Place.First, enabled = catalogId(track.id)) {
+            close { actions.openPage("similar-tracks:" + track.id) }
+        }
+        Item("person", "Похожие исполнители", Place.Middle, enabled = choices.isNotEmpty()) {
+            if (choices.size == 1) close { actions.openPage("similar-artists:" + choices.single().id) } else onPage("similar-choose")
+        }
+        Item("block", "Не рекомендовать исполнителя", Place.Last, enabled = choices.isNotEmpty()) {
+            if (choices.size == 1) close { actions.openPage("exclude-artist:" + choices.single().id) } else onPage("exclude-choose")
+        }
+    }
     val saved by app.downloads.done.collectAsStateWithLifecycle()
     val queued by app.downloads.pending.collectAsStateWithLifecycle()
     val permission by app.downloads.ownerPermission.collectAsStateWithLifecycle()
@@ -254,26 +286,21 @@ private fun ColumnScope.Main(
 
 @Composable
 private fun ColumnScope.Playlists(
-    app: App, busy: Boolean, error: String, onBack: () -> Unit, onNew: () -> Unit,
+    app: App, busy: Boolean, error: String,
     onChoose: (Playlist) -> Unit,
 ) {
     val all by app.library.playlists.collectAsStateWithLifecycle()
     val loading by app.library.playlistsLoading.collectAsStateWithLifecycle()
     val loadError by app.library.playlistsError.collectAsStateWithLifecycle()
-    val own = app.library.ownPlaylists(all)
-    val colors = MaterialTheme.colorScheme
-    Back("Добавить в плейлист", onBack, enabled = !busy)
-    Text("Выберите подборку или создайте новую для этого трека.",
-        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
-    Group { Item("playlist_add", "Новый плейлист", Place.Single, more = true, chosen = true,
-        note = "Создать новую подборку", enabled = !busy, onClick = onNew) }
-    Text("Ваши плейлисты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+    var query by rememberSaveable { mutableStateOf("") }
+    val own = app.library.ownPlaylists(all).filter { it.title.contains(query.trim(),ignoreCase = true) }
+    androidx.compose.material3.OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), enabled = !busy,
+        singleLine = true, placeholder = { Text("Найти плейлист") })
     if (busy) PlaylistStatus("Добавляем трек…", busy = true)
     if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
     if (loading) PlaylistStatus(if (own.isEmpty()) "Загружаем плейлисты…" else "Обновляем список…", busy = true)
     else if (loadError.isNotEmpty()) PlaylistStatus(loadError, failed = true, retry = if (!busy) app.library::refreshPlaylists else null)
-    else if (own.isEmpty()) PlaylistStatus("У вас пока нет своих плейлистов. Создайте первый.")
+    else if (own.isEmpty()) PlaylistStatus(if (query.isBlank()) "Нет доступных собственных плейлистов. Создайте новый." else "Ничего не найдено. Измените запрос.")
     if (own.isNotEmpty()) Group {
         own.forEachIndexed { index, playlist ->
             Item("queue_music", playlist.title, at(index, own.size), note = tracksCount(playlist.trackCount), enabled = !busy,
@@ -281,31 +308,6 @@ private fun ColumnScope.Playlists(
                 trailingIcon = "add") { onChoose(playlist) }
         }
     }
-}
-
-@Composable
-private fun ColumnScope.NewPlaylist(busy: Boolean, error: String, onBack: () -> Unit, onCreate: (String) -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    val colors = MaterialTheme.colorScheme
-    val focus = LocalFocusManager.current
-    fun submit() {
-        val name = validPlaylistName(title) ?: return
-        if (!busy) { focus.clearFocus(); onCreate(name) }
-    }
-    Back("Новый плейлист", onBack, enabled = !busy)
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(colors.surfaceContainerHigh)
-        .padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        PlaylistBadge("playlist_add")
-        Text("Придумайте название. Трек автоматически добавится в новый плейлист.", Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-    }
-    PlaylistNameField(title, { title = it }, !busy, ::submit)
-    if (error.isNotEmpty()) PlaylistStatus(error, failed = true)
-    Button(onClick = ::submit, enabled = !busy && validPlaylistName(title) != null, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-        if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-        else Text("Создать и добавить трек", style = MaterialTheme.typography.labelLarge)
-    }
-    TextButton(onClick = onBack, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Отмена") }
 }
 
 /** Заголовок страницы-подменю со стрелкой назад. */

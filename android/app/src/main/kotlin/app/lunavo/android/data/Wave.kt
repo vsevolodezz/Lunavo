@@ -61,7 +61,33 @@ class Wave(
 
     private var sessionId = ""
     private var batchId = ""
-    private val history = WaveHistory()
+    private var waveAuthEpoch = -1L
+    private val publicHistory = WaveHistory()
+    private var roomHistory = WaveHistory()
+    private var privateSeeds: List<String>? = null
+    private val history get() = if (privateSeeds != null) roomHistory else publicHistory
+    private var roomCheck = 0
+    private var heardOccurrence: String? = null
+    private var heardPrivacyEpoch = -1L
+
+    /** Only an explicit play action may start a private session, after a fresh detail GET. */
+    suspend fun playRoom(id: String) {
+        val uid = session.account?.uid ?: return
+        val epoch = api.authEpoch
+        val check = ++roomCheck
+        val seeds = api.room(uid, epoch, id).seeds ?: throw IOException("Доступ к комнате не подтверждён")
+        if (check != roomCheck || !api.active(epoch) || session.account?.uid != uid) throw kotlinx.coroutines.CancellationException("Запуск сменился")
+        privateSeeds = seeds
+        roomHistory = WaveHistory()
+        station = ""
+        val job = newSession(false) ?: throw IOException("Не удалось открыть комнату")
+        val gen = generation
+        job.join()
+        if (!active(gen, uid)) throw kotlinx.coroutines.CancellationException("Запуск сменился")
+        if (_error.value.isNotBlank()) throw IOException("Не удалось открыть комнату")
+    }
+
+    private fun leaveRoom() { roomCheck++; privateSeeds = null; roomHistory = WaveHistory() }
     private var accountUid = session.account?.uid
     private var advanceAtTail: Pair<String, Boolean>? = null
     private var fetching = false
@@ -85,12 +111,14 @@ class Wave(
 
     /** Запустить волну с нынешними настройками. */
     fun start() {
+        leaveRoom()
         station = ""
         newSession(replace = false)
     }
 
     /** Волна по треку или исполнителю: только их сид, настройки «Моей волны» не участвуют. */
     fun playStation(seed: String) {
+        leaveRoom()
         station = seed
         newSession(replace = false)
     }
@@ -102,6 +130,7 @@ class Wave(
         _selection.value = selection
         settings.waveSeeds.value = selection.values.joinToString(",")
         if (active) {
+            leaveRoom()
             station = "" // смена настроек возвращает к «Моей волне»
             newSession(replace = true)
         }
@@ -112,12 +141,17 @@ class Wave(
         _selection.value = emptyMap()
         settings.waveSeeds.value = ""
         if (active) {
+            leaveRoom()
             station = ""
             newSession(replace = true)
         }
     }
 
+    private fun waveContext(seeds: List<String>) = if (privateSeeds != null) PlayContext.Wave.copy(from = PlayContext.PRIVATE_ROOM)
+        else PlayContext.Wave.copy(sessionId = sessionId, batchId = batchId, seeds = seeds.joinToString(","))
+
     private fun seeds(): List<String> {
+        privateSeeds?.let { return it }
         if (station.isNotEmpty()) return listOf(station)
         val selection = _selection.value
         return listOf(selection["context"] ?: WAVE_SEED) + selection.filterKeys { it != "context" }.values
@@ -125,6 +159,7 @@ class Wave(
 
     /** A late radio response must not refill or start playback in a newly opened task. */
     internal fun cancelPendingPlayback(clearHistory: Boolean = true) {
+        leaveRoom()
         generation++
         job?.cancel(); job = null
         feedJob?.cancel(); feedJob = null
@@ -132,40 +167,52 @@ class Wave(
         _loading.value = false
         sessionId = ""
         batchId = ""
+        waveAuthEpoch = -1L
         advanceAtTail = null
-        if (clearHistory) history.clear()
+        if (clearHistory) publicHistory.clear()
     }
 
     private fun queuedTracks(): List<Track> {
         val engine = tracker()?.player ?: return emptyList()
         val current = engine.currentMediaItem ?: return emptyList()
+        // Never send another room's queue (or the personal queue) in a private request.
+        if (privateSeeds != null) return emptyList()
+        if (current.playContext().from == PlayContext.PRIVATE_ROOM) return emptyList()
         return if (current.playContext().wave) {
-            List(engine.mediaItemCount, engine::getMediaItemAt).map { it.toTrack() }
+            List(engine.mediaItemCount, engine::getMediaItemAt).filter { it.playContext().from != PlayContext.PRIVATE_ROOM }.map { it.toTrack() }
         } else listOf(current.toTrack())
     }
 
     private fun active(gen: Int, uid: String): Boolean =
-        gen == generation && session.account?.uid == uid
+        gen == generation && session.account?.uid == uid && api.active(waveAuthEpoch)
 
     /** Do not trust the server to exclude duplicates. Retry stale or duplicate-only
      * replies with the same seeds and the live queue, without clearing that queue. */
     private suspend fun uniqueBatch(gen: Int, uid: String, requestSeeds: List<String>, initialSession: String): RotorBatch? =
         history.fetchUnique(initialSession, { active(gen, uid) }, ::queuedTracks) { sid, queue ->
-            if (sid.isEmpty()) api.rotorSessionNew(requestSeeds, queue) else api.rotorSessionTracks(sid, queue)
+            if (sid.isEmpty()) api.rotorSessionNew(requestSeeds, queue, privateRoom = privateSeeds != null || settings.noReport.value) else api.rotorSessionTracks(sid, queue)
         }
 
-    private fun newSession(replace: Boolean) {
-        val uid = session.account?.uid ?: return
+    private fun newSession(replace: Boolean): Job? {
+        val uid = session.account?.uid ?: return null
         val gen = ++generation
+        waveAuthEpoch = api.authEpoch
         val requestSeeds = seeds()
         job?.cancel()
         feedJob?.cancel(); feedJob = null
         advanceAtTail = null
         fetching = false
-        job = scope.launch {
+        val launch = scope.launch {
             _loading.value = true
             _error.value = ""
             try {
+                if (privateSeeds == null && !settings.noReport.value) {
+                    val previous = try { kotlinx.coroutines.withTimeoutOrNull(3000L) { api.cloudRecent(uid, api.authEpoch) } }
+                        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                        catch (_: Exception) { null }
+                    if (!active(gen, uid)) return@launch
+                    if (previous != null) publicHistory.mergeCloud(previous)
+                }
                 val batch = uniqueBatch(gen, uid, requestSeeds, "")
                 if (!active(gen, uid)) return@launch
                 if (batch == null) {
@@ -180,17 +227,21 @@ class Wave(
                 _loading.value = false
                 if (replace && engine != null && engine.currentMediaItem?.playContext()?.wave == true) {
                     engine.removeMediaItems(engine.currentMediaItemIndex + 1, engine.mediaItemCount)
-                    engine.addMediaItems(batch.tracks.map { it.toMediaItem(PlayContext.Wave) })
+                    engine.addMediaItems(batch.tracks.map { it.toMediaItem(waveContext(requestSeeds)) })
                     feed()
                 } else {
-                    player.play(batch.tracks, 0, PlayContext.Wave)
+                    if (!player.play(batch.tracks, 0, waveContext(requestSeeds))) {
+                        _error.value = "Плеер ещё подключается. Попробуйте открыть волну снова."
+                    }
                 }
             } catch (e: IOException) {
-                if (active(gen, uid)) _error.value = "Не удалось запустить волну: ${e.message}"
+                if (active(gen, uid)) _error.value = "Не удалось запустить волну. Проверьте подключение к интернету."
             } finally {
-                if (active(gen, uid)) _loading.value = false
+                if (gen == generation) _loading.value = false
             }
         }
+        job = launch
+        return launch
     }
 
     /** At the end, request fresh recommendations rather than restart an exhausted queue. */
@@ -208,6 +259,8 @@ class Wave(
         val engine = tracker()?.player ?: return
         val item = engine.currentMediaItem ?: return
         val uid = session.account?.uid ?: return
+        if ((item.playContext().from == PlayContext.PRIVATE_ROOM) != (privateSeeds != null)) return
+        if (!api.active(waveAuthEpoch)) return
         if (!item.playContext().wave || fetching || _loading.value || sessionId.isEmpty()) return
         if (engine.mediaItemCount - engine.currentMediaItemIndex - 1 >= MIN_AHEAD) return
         fetching = true
@@ -234,7 +287,7 @@ class Wave(
                 val ended = now.playbackState == Player.STATE_ENDED && now.playWhenReady
                 val requested = advanceAtTail?.takeIf { it.first == current.queueIdentity() }
                 advanceAtTail = null
-                now.addMediaItems(batch.tracks.map { it.toMediaItem(PlayContext.Wave) })
+                now.addMediaItems(batch.tracks.map { it.toMediaItem(waveContext(requestSeeds)) })
                 _error.value = ""
                 if (atTail && (ended || requested != null) && now.currentMediaItemIndex == oldIndex) {
                     now.seekTo(oldIndex + 1, 0L)
@@ -243,7 +296,7 @@ class Wave(
             } catch (e: IOException) {
                 Log.w(TAG, "волна: следующая партия не загрузилась: ${e.message}")
             } finally {
-                if (active(gen, uid)) {
+                if (gen == generation) {
                     fetching = false
                     advanceAtTail = null
                 }
@@ -255,13 +308,29 @@ class Wave(
 
     override fun trackStarted(item: MediaItem) {
         if (!item.playContext().wave) return
-        feedback("trackStarted", item.toTrack().fullId)
+        heardOccurrence = null
+        heardPrivacyEpoch = if (settings.noReport.value) -1L else settings.noReport.revision
         feed()
+    }
+
+    override fun trackHeard(item: MediaItem, playedSeconds: Double, positionSeconds: Double) {
+        val ctx = item.playContext()
+        if (!ctx.wave || ctx.from == PlayContext.PRIVATE_ROOM || ctx.sessionId != sessionId || heardOccurrence == item.queueIdentity() ||
+            settings.noReport.value || settings.noReport.revision != heardPrivacyEpoch || !api.active(waveAuthEpoch)) return
+        heardOccurrence = item.queueIdentity()
+        feedback("trackStarted", item.toTrack().fullId, ctx = ctx)
+    }
+
+    override fun sourceUnavailable(item: MediaItem) {
+        if (heardOccurrence == item.queueIdentity()) {
+            heardOccurrence = null
+            heardPrivacyEpoch = -1L
+        }
     }
 
     override fun trackEnded(item: MediaItem, playedSeconds: Double, endSeconds: Double, natural: Boolean) {
         if (!item.playContext().wave) return
-        feedback(if (natural) "trackFinished" else "skip", item.toTrack().fullId, playedSeconds)
+        if (heardOccurrence == item.queueIdentity() && heardPrivacyEpoch == settings.noReport.revision && playedSeconds > 0 && item.playContext().from != PlayContext.PRIVATE_ROOM && item.playContext().sessionId == sessionId) feedback(if (natural) "trackFinished" else "skip", item.toTrack().fullId, playedSeconds, ctx = item.playContext())
         if (natural && tracker()?.player?.playbackState == Player.STATE_ENDED) feed()
     }
 
@@ -270,21 +339,29 @@ class Wave(
         val tracker = tracker() ?: return
         val current = tracker.player.currentMediaItem ?: return
         if (!current.playContext().wave) return
+        if (current.playContext().from == PlayContext.PRIVATE_ROOM || current.playContext().sessionId != sessionId) return
         val played = tracker.playedSeconds.takeIf { kind == "dislike" && current.mediaId == track.id }
-        feedback(kind, track.fullId, played)
+        // Feedback belongs to this exact currently playing occurrence, not an arbitrary row liked in another screen.
+        if (current.mediaId == track.id) feedback(kind, track.fullId, played, ctx = current.playContext())
     }
 
-    private fun feedback(type: String, trackId: String? = null, played: Double? = null, from: String? = null) {
-        val session = sessionId
-        if (session.isEmpty()) return
+    private fun feedback(type: String, trackId: String? = null, played: Double? = null, from: String? = null, ctx: PlayContext? = null) {
+        val uid = session.account?.uid ?: return
+        val epoch = api.authEpoch
+        val session = ctx?.sessionId ?: sessionId
+        if (session.isEmpty() || privateSeeds != null || ctx?.from == PlayContext.PRIVATE_ROOM ||
+            !api.active(waveAuthEpoch) || epoch != waveAuthEpoch) return
         if (settings.noReport.value) {
             Log.w(TAG, "волна: $type ${trackId.orEmpty()} (не отправлено: noReport)")
             return
         }
-        val batch = batchId
+        val batch = ctx?.batchId ?: batchId
+        val privacyEpoch = settings.noReport.revision
+        if (batch.isEmpty()) return
         scope.launch {
             try {
-                api.rotorFeedback(session, type, batch, trackId, played, from)
+                if (this@Wave.session.account?.uid != uid || !api.active(epoch) || settings.noReport.value || settings.noReport.revision != privacyEpoch) return@launch
+                api.rotorFeedback(session, type, batch, trackId, played, from, uid, epoch)
             } catch (e: IOException) {
                 Log.w(TAG, "волна: обратная связь не отправилась: ${e.message}")
             }

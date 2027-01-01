@@ -29,7 +29,7 @@ pub mod models;
 pub mod sign;
 
 pub use client::{
-    ClientConfig, LyricsFormat, PlayAudio, RotorEvent, RotorFeedback, RotorSessionNew, SearchType, YmClient,
+    ClientConfig, LyricsFormat, PlayReport, RotorEvent, RotorFeedback, RotorSessionNew, SearchType, YmClient,
     utc_now_iso,
 };
 pub use diff::{DiffOp, DiffTrack};

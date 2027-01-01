@@ -25,7 +25,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
@@ -58,6 +60,31 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
 
     @Volatile
     var token: String? = null
+        set(value) {
+            if (value != field) authEpoch++
+            field = value
+        }
+
+    @Volatile internal var authEpoch = 0L
+        private set
+    private val writes = http.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
+
+    private fun Request.once(): Request {
+        val original = body ?: return this
+        // Disallow replay even if a server answers 503 with Retry-After: 0.
+        val singleUse = object : okhttp3.RequestBody() {
+            override fun contentType() = original.contentType()
+            override fun contentLength() = original.contentLength()
+            override fun isOneShot() = true
+            override fun writeTo(sink: okio.BufferedSink) = original.writeTo(sink)
+        }
+        return newBuilder().method(method, singleUse).build()
+    }
+
+    internal fun active(epoch: Long) = token != null && epoch == authEpoch
+    private fun checkAccount(uid: String, epoch: Long) {
+        if (!catalogId(uid) || !active(epoch)) throw IOException("Аккаунт изменился")
+    }
 
     private val gate = Semaphore(MAX_CONCURRENT)
     private val json = Json {
@@ -91,13 +118,22 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
 
     // --- аккаунт и библиотека -----------------------------------------------------
 
-    suspend fun accountStatus(): AccountStatusDto = call(AccountStatusDto.serializer(), request("/account/status"))
+    suspend fun accountStatus(): AccountStatusDto = call(AccountStatusDto.serializer(), request("/account/status")).also {
+        if (!catalogId(it.account.uid)) throw IOException("Не удалось подтвердить аккаунт")
+    }
 
-    /** Полные идентификаторы ('id:albumId') в порядке «новые сверху». */
-    suspend fun likedTrackIds(uid: String): List<String> =
-        call(LikesDto.serializer(), request("/users/$uid/likes/tracks")).library.tracks.map {
-            if (it.albumId.isNullOrEmpty()) it.id else "${it.id}:${it.albumId}"
+    /** Fetch collection metadata only; the likes list determines membership and display order. */
+    internal suspend fun likedCollection(uid: String, epoch: Long): LikedCollection {
+        checkAccount(uid, epoch)
+        val refs = LikedCollection.references(call(JsonElement.serializer(), request("/users/$uid/likes/tracks")))
+        val liked = LikedCollection.hydrate(refs) { chunk ->
+            checkAccount(uid, epoch)
+            val form = mapOf("track-ids" to chunk.joinToString(","), "with-positions" to "True")
+            call(JsonArray.serializer(), request("/tracks", form = form)).also { checkAccount(uid, epoch) }
         }
+        checkAccount(uid, epoch)
+        return liked
+    }
 
     suspend fun tracks(ids: List<String>): List<Track> {
         if (ids.isEmpty()) return emptyList()
@@ -105,20 +141,29 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
         return call(ListSerializer(TrackDto.serializer()), request("/tracks", form = form)).map { it.toTrack() }
     }
 
-    suspend fun setLiked(uid: String, fullId: String, liked: Boolean) {
+    suspend fun setLiked(uid: String, fullId: String, liked: Boolean, epoch: Long = authEpoch) {
         val action = if (liked) "add-multiple" else "remove"
-        call(JsonElement.serializer(), request("/users/$uid/likes/tracks/$action", form = mapOf("track-ids" to fullId)))
+        trackPreference(uid, epoch, "likes/tracks/$action", fullId)
     }
 
-    suspend fun setDisliked(uid: String, fullId: String) {
-        call(JsonElement.serializer(), request("/users/$uid/dislikes/tracks/add-multiple", form = mapOf("track-ids" to fullId)))
+    suspend fun setDisliked(uid: String, fullId: String, epoch: Long = authEpoch) =
+        trackPreference(uid, epoch, "dislikes/tracks/add-multiple", fullId)
+
+    private suspend fun trackPreference(uid: String, epoch: Long, path: String, fullId: String) {
+        checkAccount(uid, epoch)
+        if (!LikedCollection.validReference(fullId)) throw IOException("Некорректный трек")
+        val req = request("/users/$uid/$path", form = mapOf("track-ids" to fullId))
+        val (status, body) = gate.withPermit { checkAccount(uid, epoch); execute(req.once(), writes) }
+        if (status !in 200..299) throw failure(status, body)
+        ListeningMetadata.requireTrackPreferenceAck(body)
+        checkAccount(uid, epoch)
     }
 
     suspend fun playlists(uid: String): List<Playlist> =
-        call(ListSerializer(PlaylistDto.serializer()), request("/users/$uid/playlists/list")).map { it.toPlaylist() }
+        call(ListSerializer(PlaylistDto.serializer()), request("/users/$uid/playlists/list")).filter { it.ordinaryPlaylist() }.map { it.toPlaylist() }
 
     suspend fun playlistTracks(uid: String, kind: String): List<Track> {
-        val items = call(PlaylistDto.serializer(), request("/users/$uid/playlists/$kind")).tracks
+        val items = ordinaryPlaylistDetail(uid, kind).tracks
         // Обычно треки приходят целиком; каких нет — дозапрашиваем порциями, сохраняя порядок
         val missing = items.filter { it.track == null }.map { it.id }
         val fetched = missing.chunked(CHUNK).flatMap { tracks(it) }.associateBy { it.id }
@@ -126,8 +171,16 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
     }
 
     /** Ревизия плейлиста: без неё его состав не изменить. */
+    private suspend fun ordinaryPlaylistDetail(uid: String, kind: String): PlaylistDto {
+        require(catalogId(uid) && catalogId(kind))
+        val row = call(PlaylistDto.serializer(), request("/users/$uid/playlists/$kind").newBuilder()
+            .header("Cache-Control", "no-cache, no-store").build())
+        if (!row.matchesOrdinary(uid,kind)) throw IOException("Плейлист больше недоступен")
+        return row
+    }
+
     suspend fun playlistRevision(uid: String, kind: String): Int =
-        call(PlaylistDto.serializer(), request("/users/$uid/playlists/$kind")).revision
+        ordinaryPlaylistDetail(uid, kind).revision.takeIf { it > 0 } ?: throw IOException("Не удалось проверить версию плейлиста")
 
     /**
      * Вставить трек в начало плейлиста. Устаревшая [revision] — [ApiException.staleRevision]:
@@ -147,24 +200,26 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
             })
         }
         val form = mapOf("kind" to kind, "revision" to revision.toString(), "diff" to diff.toString())
-        return call(PlaylistDto.serializer(), request("/users/$uid/playlists/$kind/change", form = form))
+        val updated = call(PlaylistDto.serializer(), request("/users/$uid/playlists/$kind/change", form = form))
+        if (!updated.matchesOrdinary(uid,kind) || updated.revision <= revision)
+            throw IOException("Сервер не подтвердил изменение плейлиста")
+        return updated
     }
 
     suspend fun playlistCreate(uid: String, title: String): PlaylistDto =
         call(PlaylistDto.serializer(), request("/users/$uid/playlists/create", form = mapOf("title" to title, "visibility" to "public")))
 
-    /** Delete endpoint returns a successful HTTP status even when result is absent. */
+    /** A delete must match a freshly read ordinary playlist, then receive the server acknowledgement. */
     suspend fun playlistDelete(uid: String, kind: String) {
         require(uid.toLongOrNull()?.let { it > 0L } == true && kind.toLongOrNull()?.let { it > 0L && it != 3L } == true)
-        send<Unit>(request("/users/$uid/playlists/$kind/delete", form = emptyMap())) { body ->
-            if (body.isNotBlank()) {
-                val result = runCatching { json.parseToJsonElement(body) }.getOrElse {
-                    throw ApiException(200, "invalid-response", "Не удалось подтвердить удаление")
-                }
-                val error = (result as? JsonObject)?.get("error")
-                if (error != null && error != JsonNull) throw failure(200, body)
-            }
-        }
+        config.requireConfigured()
+        val epoch = authEpoch
+        checkAccount(uid,epoch)
+        ordinaryPlaylistDetail(uid,kind)
+        checkAccount(uid,epoch)
+        val result = call(JsonElement.serializer(),request("/users/$uid/playlists/$kind/delete", form = emptyMap()))
+        if (result != JsonPrimitive("ok")) throw ApiException(200, "invalid-response", "Не удалось подтвердить удаление")
+
     }
 
     /** Сиды закреплённых волн ('track:123', 'artist:45'). Формат ответа не документирован — читаем терпимо. */
@@ -238,10 +293,50 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
         waveGroups(call(JsonObject.serializer(), request("/rotor/wave/settings", mapOf("seeds" to WAVE_SEED))))
 
     /** Новая сессия по сидам. [queue] — недавние треки ('id:albumId'), чтобы волна их не повторяла. */
-    suspend fun rotorSessionNew(seeds: List<String>, queue: List<String>): RotorBatch {
+    internal suspend fun rooms(uid: String, epoch: Long): List<RoomInfo> {
+        checkAccount(uid, epoch)
+        val req = request("/wave/rooms").newBuilder().header("Cache-Control", "no-cache, no-store").build()
+        val rows = send(req) { response ->
+            if (response.isBlank()) return@send JsonArray(emptyList())
+            val root = json.parseToJsonElement(response)
+            val value = if (root is JsonObject) {
+                if (root["error"]?.let { it !is JsonNull } == true || !root.containsKey("result"))
+                    throw IOException("Не удалось загрузить комнаты")
+                root["result"]
+            } else root
+            when (value) {
+                JsonNull -> JsonArray(emptyList())
+                is JsonArray -> value
+                else -> throw IOException("Не удалось загрузить комнаты")
+            }
+        }
+        checkAccount(uid, epoch)
+        return rows.mapNotNull { RoomInfo.parse(it, uid) }.distinctBy { it.id }
+    }
+
+    /** Exactly one creation attempt. Do not retry an ambiguous POST or enter/start the room. */
+    internal suspend fun createRoomInvite(uid: String, epoch: Long): RoomInvite {
+        checkAccount(uid, epoch)
+        val req = request("/wave/rooms").newBuilder().post(ByteArray(0).toRequestBody(null)).build()
+        val (status, body) = gate.withPermit { checkAccount(uid, epoch); execute(req.once(), writes) }
+        checkAccount(uid, epoch)
+        if (status !in 200..299) throw failure(status, body)
+        return RoomInvite.fromCreate(json.parseToJsonElement(body)) ?: throw IOException("Приглашение не подтверждено")
+    }
+
+    internal suspend fun room(uid: String, epoch: Long, id: String): RoomInfo {
+        checkAccount(uid, epoch)
+        require(RoomInfo.validId(id))
+        val data = call(JsonObject.serializer(), request("/wave/rooms/$id").newBuilder().header("Cache-Control", "no-cache, no-store").build())
+        checkAccount(uid, epoch)
+        return RoomInfo.parse(data, uid)?.takeIf { it.id == id } ?: throw IOException("Комната недоступна")
+    }
+
+    suspend fun rotorSessionNew(seeds: List<String>, queue: List<String>, privateRoom: Boolean = false): RotorBatch {
         val body = buildJsonObject {
             put("seeds", JsonArray(seeds.map { JsonPrimitive(it) }))
             if (queue.isNotEmpty()) put("queue", JsonArray(queue.map { JsonPrimitive(it) }))
+            if (privateRoom) put("incognito", true)
             put("includeTracksInResponse", true)
         }
         return call(RotorDto.serializer(), request("/rotor/session/new", body = body)).toBatch()
@@ -249,6 +344,7 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
 
     /** Следующая партия; [RotorBatch.unknownSession] — сессия протухла, нужна новая. */
     suspend fun rotorSessionTracks(sessionId: String, queue: List<String>): RotorBatch {
+        if (!validRotorSessionId(sessionId)) throw IOException("Некорректная сессия волны")
         val body = buildJsonObject { put("queue", JsonArray(queue.map { JsonPrimitive(it) })) }
         return call(RotorDto.serializer(), request("/rotor/session/$sessionId/tracks", body = body)).toBatch()
     }
@@ -261,7 +357,11 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
         trackId: String? = null,
         playedSeconds: Double? = null,
         from: String? = null,
+        uid: String,
+        epoch: Long,
     ) {
+        checkAccount(uid, epoch)
+        if (!validRotorSessionId(sessionId)) throw IOException("Некорректная сессия волны")
         val body = buildJsonObject {
             put("event", buildJsonObject {
                 put("type", type)
@@ -272,7 +372,11 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
             put("batchId", batchId)
             from?.let { put("from", it) }
         }
-        call(JsonElement.serializer(), request("/rotor/session/$sessionId/feedback", body = body))
+        val req = request("/rotor/session/$sessionId/feedback", body = body)
+        val (status, response) = gate.withPermit { checkAccount(uid, epoch); execute(req.once(), writes) }
+        if (status !in 200..299) throw failure(status, response)
+        ListeningMetadata.requireAck(response)
+        checkAccount(uid, epoch)
     }
 
     /** Синхронный текст трека в формате LRC или null, если у Яндекса его нет. */
@@ -293,32 +397,131 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
 
     // --- воспроизведение ----------------------------------------------------------
 
-    /** Учёт прослушивания: по нему Яндекс строит историю, рекомендации и «Мою волну». */
-    suspend fun playAudio(
-        uid: String,
-        track: Track,
-        from: String,
-        playlistId: String,
-        playId: String,
-        playedSeconds: Double,
-        endSeconds: Double,
-    ) {
-        val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
-        val form = buildMap {
-            put("track-id", track.id)
-            put("from-cache", "False")
-            put("from", from)
-            put("play-id", playId)
-            put("uid", uid)
-            put("timestamp", now)
-            put("track-length-seconds", (track.durationMs / 1000).toString())
-            put("total-played-seconds", playedSeconds.toString())
-            put("end-position-seconds", endSeconds.toString())
-            if (track.albumId.isNotEmpty()) put("album-id", track.albumId)
-            if (playlistId.isNotEmpty()) put("playlist-id", playlistId)
-            put("client-now", now)
+    suspend fun artistName(id: String): String {
+        require(catalogId(id))
+        val data = call(ArtistBriefDto.serializer(), request("/artists/$id/brief-info")).artist
+        if (data.id != id || data.name.isBlank()) throw IOException("Не удалось определить исполнителя")
+        return data.name
+    }
+
+    suspend fun similarTracks(id: String): List<Track> {
+        require(catalogId(id))
+        val data = call(JsonElement.serializer(), request("/tracks/$id/similar"))
+        return ListeningMetadata.list(data, "similarTracks").mapNotNull(ListeningMetadata::track)
+            .filter { it.available && it.id != id }.distinctBy { it.id }
+    }
+
+    suspend fun similarArtists(id: String): List<Artist> {
+        require(catalogId(id))
+        val data = call(JsonElement.serializer(), request("/artists/$id/similar"))
+        return ListeningMetadata.list(data, "similarArtists").mapNotNull(ListeningMetadata::artist)
+            .filter { it.id != id }.distinctBy { it.id }
+    }
+
+    suspend fun excludedArtists(uid: String, epoch: Long): List<Artist> {
+        checkAccount(uid, epoch)
+        val data = call(JsonArray.serializer(), request("/users/$uid/dislikes/artists"))
+        checkAccount(uid, epoch)
+        return data.mapNotNull(ListeningMetadata::artist).distinctBy { it.id }
+    }
+
+    suspend fun excludeArtist(uid: String, epoch: Long, id: String, exclude: Boolean) {
+        require(catalogId(id))
+        checkAccount(uid, epoch)
+        val action = if (exclude) "add-multiple" else "remove"
+        val req = request("/users/$uid/dislikes/artists/$action", form = mapOf("artist-ids" to id))
+        val (status, body) = gate.withPermit { checkAccount(uid, epoch); execute(req.once(), writes) }
+        if (status !in 200..299) throw failure(status, body)
+        val root = json.parseToJsonElement(body) as? JsonObject
+        if (root == null || root["result"] != JsonPrimitive("ok") || root["error"]?.let { it !is JsonNull } == true)
+            throw IOException("Не удалось подтвердить изменение")
+        checkAccount(uid, epoch)
+    }
+
+    internal suspend fun reportPlay(uid: String, epoch: Long, event: JsonObject) {
+        checkAccount(uid, epoch)
+        val payload = buildJsonObject { put("plays", buildJsonArray { add(event) }) }
+        val req = request("/plays", mapOf("clientNow" to Instant.now().toString()), body = payload)
+            .newBuilder().header("X-Yandex-Music-Multi-Auth-User-Id", uid).build()
+        val (status, body) = gate.withPermit { checkAccount(uid, epoch); execute(req.once(), writes) }
+        if (status !in 200..299) throw failure(status, body)
+        ListeningMetadata.requireAck(body)
+        checkAccount(uid, epoch)
+    }
+
+    internal suspend fun cloudRecent(uid: String, epoch: Long): List<String> = historyRows(uid, epoch, 0).take(60).map {
+        if (it.albumId.isBlank()) it.id else "${it.id}:${it.albumId}"
+    }
+
+    private suspend fun historyRows(uid: String, epoch: Long, models: Int): List<HistorySlot> {
+        checkAccount(uid, epoch)
+        val req = request("/music-history", mapOf("fullModelsCount" to models.toString())).newBuilder()
+            .header("Cache-Control", "no-cache, no-store").build()
+        val rows = ListeningMetadata.history(call(JsonElement.serializer(), req))
+        checkAccount(uid, epoch)
+        return rows
+    }
+
+    suspend fun cloudHistory(uid: String, epoch: Long): List<Track> {
+        val rows = historyRows(uid, epoch, 100)
+        // A sparse response is still useful. Hydrate only observed identities; no media is requested.
+        val models = mutableMapOf<Pair<String, String>,Track>()
+        val denied = mutableSetOf<Pair<String, String>>()
+        fun remember(row: HistorySlot) {
+            if (row.denied) { denied.add(row.key); models.remove(row.key) }
+            else if (row.key !in denied) row.model?.let { model ->
+                models.putIfAbsent(row.key, model)
+                // A proven album model can also satisfy an exact qualified occurrence.
+                val qualified = model.id to model.albumId
+                if (qualified.second.isNotEmpty() && qualified !in denied) models.putIfAbsent(qualified,model)
+            }
         }
-        call(JsonElement.serializer(), request("/play-audio", form = form))
+        rows.forEach(::remember)
+        fun best(row: HistorySlot) = if (row.key in denied) null else models[row.key]
+        suspend fun optional(block: suspend () -> Unit) {
+            try { kotlinx.coroutines.withTimeoutOrNull(2000L) { block() } }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { /* preserve rows already confirmed, try the next metadata source */ }
+        }
+        kotlinx.coroutines.withTimeoutOrNull(8000L) {
+            val qualified = rows.filter { it.key !in denied && it.albumId.isNotBlank() && best(it) == null }
+                .distinctBy { it.key }
+            for (batch in qualified.chunked(100)) {
+                checkAccount(uid, epoch)
+                optional {
+                    val body = buildJsonObject { put("items", buildJsonArray {
+                        for (row in batch) add(buildJsonObject {
+                            put("type", "track")
+                            put("data", buildJsonObject { put("itemId", buildJsonObject { put("trackId", row.id); put("albumId", row.albumId) }) })
+                        })
+                    }) }
+                    val result = call(JsonObject.serializer(), request("/music-history/items", body = body))
+                    val items = ListeningMetadata.list(result, "items")
+                    val got = ListeningMetadata.history(buildJsonObject { put("historyTracks", items) })
+                    val keys = batch.mapTo(HashSet()) { it.key }
+                    got.filter { it.key in keys }.forEach(::remember)
+                }
+            }
+            val missing = rows.filter { it.key !in denied && best(it) == null }.distinctBy { it.key }
+            for (batch in missing.chunked(100)) {
+                checkAccount(uid, epoch)
+                optional {
+                    val result = call(JsonArray.serializer(), request("/tracks", form = mapOf("track-ids" to batch.joinToString(",") { it.reference }, "with-positions" to "True")))
+                    val byId = batch.groupBy { it.id }
+                    for (raw in result) {
+                        val id = ((raw as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.substringBefore(':') ?: continue
+                        for (row in byId[id].orEmpty()) {
+                            val (model, blocked) = ListeningMetadata.historyModel(raw,row.id,row.albumId)
+                            remember(row.copy(model=model,denied=blocked))
+                        }
+                    }
+                }
+            }
+        }
+        checkAccount(uid, epoch)
+        val tracks = rows.mapNotNull(::best)
+        if (tracks.isEmpty() && rows.any { it.key !in denied }) throw IOException("Не удалось загрузить треки истории")
+        return tracks
     }
 
     /**
@@ -370,8 +573,17 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
     }
 
     private suspend fun <T> call(serializer: KSerializer<T>, request: Request): T = send(request) { body ->
-        json.decodeFromString(Envelope.serializer(serializer), body).result
+        val root = try { json.parseToJsonElement(body) as? JsonObject }
+        catch (_: kotlinx.serialization.SerializationException) { null }
+        if (root == null) throw ApiException(200, "invalid", "Некорректный ответ Яндекс Музыки")
+        if (root["error"]?.let { it !is JsonNull && it != JsonPrimitive(false) } == true)
+            throw failure(200, body)
+        val result = root["result"]?.takeUnless { it is JsonNull }
             ?: throw ApiException(200, "empty", "Пустой ответ Яндекс Музыки")
+        // Convert malformed success responses to ordinary API errors, not uncaught background coroutine crashes.
+        try { json.decodeFromJsonElement(serializer, result) }
+        catch (_: kotlinx.serialization.SerializationException) { throw ApiException(200, "invalid", "Некорректный ответ Яндекс Музыки") }
+        catch (_: IllegalArgumentException) { throw ApiException(200, "invalid", "Некорректный ответ Яндекс Музыки") }
     }
 
     private suspend fun <T> oauth(path: String, form: Map<String, String>, serializer: KSerializer<T>): T {
@@ -381,6 +593,13 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
     }
 
     private suspend fun <T> send(request: Request, parse: (String) -> T): T {
+        // An HTTP failure can arrive after a mutation has committed. Only replay reads.
+        val readOnly = request.method == "GET" || (request.method == "POST" && request.url.encodedPath in setOf("/tracks", "/music-history/items"))
+        if (!readOnly) {
+            val (status, body) = gate.withPermit { execute(request.once(), writes) }
+            if (status !in 200..299) throw failure(status, body)
+            return parse(body)
+        }
         var pause = 800L
         repeat(RETRIES + 1) { attempt ->
             val (status, body) = gate.withPermit { execute(request) }
@@ -393,8 +612,8 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
         error("unreachable")
     }
 
-    private suspend fun execute(request: Request): Pair<Int, String> = suspendCancellableCoroutine { cont ->
-        val call = http.newCall(request)
+    private suspend fun execute(request: Request, client: OkHttpClient = http): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+        val call = client.newCall(request)
         cont.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = cont.resumeWithException(e)
@@ -445,4 +664,13 @@ class YandexApi internal constructor(private val http: OkHttpClient, private val
         const val MAX_CONCURRENT = 4
         const val RETRIES = 5 // паузы 0,8 → 12,8 с: всего до ~25 с
     }
+}
+
+internal fun PlaylistDto.ordinaryPlaylist(): Boolean =
+    (collective == null || collective == JsonNull || (collective as? JsonPrimitive)?.content == "false") &&
+    (coauthors == null || coauthors == JsonNull || (coauthors as? JsonArray)?.isEmpty() == true)
+
+internal fun PlaylistDto.matchesOrdinary(expectedUid: String, expectedKind: String): Boolean {
+    val owners = listOf(uid,owner.uid).filter(String::isNotEmpty)
+    return ordinaryPlaylist() && kind == expectedKind && owners.isNotEmpty() && owners.all { it == expectedUid }
 }

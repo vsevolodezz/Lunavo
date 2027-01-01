@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,10 +60,12 @@ fun ArtistScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     onOpenAlbum: (Album) -> Unit,
+    onSimilar: () -> Unit, onRecommendations: () -> Unit,
 ) {
     val artist by data.info.collectAsStateWithLifecycle()
     val albums by data.albums.collectAsStateWithLifecycle()
     val tracks by data.popular.tracks.collectAsStateWithLifecycle()
+    val playable = remember(tracks) { tracks.filter { it.available } }
     val loading by data.popular.loading.collectAsStateWithLifecycle()
     val error by data.popular.error.collectAsStateWithLifecycle()
     var allPopular by rememberSaveable { mutableStateOf(false) }
@@ -73,7 +76,7 @@ fun ArtistScreen(
     val listState = rememberLazyListState()
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column {
-            PageTitle(name.ifEmpty { "Исполнитель" }, onBack = onBack)
+            PageTitle(name.ifEmpty { "Исполнитель" }, onBack = onBack, maxLines = 2)
             LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding() + 16.dp)) {
                 item(key = "header") {
                     Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 8.dp)) {
@@ -82,18 +85,22 @@ fun ArtistScreen(
                             Spacer(Modifier.width(12.dp))
                             Text("Исполнитель", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if (artist != null) {
+                            androidx.compose.material3.TextButton(onClick = onSimilar, modifier = Modifier.fillMaxWidth()) { Text("Похожие исполнители") }
+                            androidx.compose.material3.TextButton(onClick = onRecommendations, modifier = Modifier.fillMaxWidth()) { Text("Рекомендации исполнителя") }
+                        }
                         if (tracks.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 val padding = PaddingValues(start = 14.dp, end = 18.dp)
-                                Button(onClick = { player.play(tracks, 0, PlayContext.Artist) }, contentPadding = padding) {
+                                Button(onClick = { if (playable.isNotEmpty()) player.play(playable, 0, PlayContext.Artist) }, enabled = playable.isNotEmpty(), contentPadding = padding) {
                                     Symbol("play_arrow", size = 18.dp, filled = true)
                                     Spacer(Modifier.width(6.dp))
                                     Text("Слушать")
                                 }
                                 FilledTonalButton(
-                                    onClick = { player.play(tracks, tracks.indices.random(), PlayContext.Artist, shuffle = true) },
-                                    contentPadding = padding,
+                                    onClick = { if (playable.isNotEmpty()) player.play(playable, playable.indices.random(), PlayContext.Artist, shuffle = true) },
+                                    enabled = playable.isNotEmpty(), contentPadding = padding,
                                 ) {
                                     Symbol("shuffle", size = 18.dp)
                                     Spacer(Modifier.width(6.dp))

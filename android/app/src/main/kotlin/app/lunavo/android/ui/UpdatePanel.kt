@@ -22,6 +22,11 @@ import app.lunavo.android.update.UpdateStore
 /** Same compact, scroll-friendly Lunavo update card for the profile and signed-out screen. */
 @Composable
 internal fun UpdatePanel(updates: UpdateStore, onlyWhenAvailable: Boolean = false) {
+    if (!updates.enabled) {
+        if (!onlyWhenAvailable) Text("Тестовая сборка · обновления стабильной версии отключены",
+            style = MaterialTheme.typography.bodySmall)
+        return
+    }
     val state by updates.state.collectAsStateWithLifecycle()
     val asset = state.available
     if (onlyWhenAvailable && asset == null) return

@@ -36,6 +36,11 @@ class SmokeTests(unittest.TestCase):
                             [], 0, stdout=str(engine))) as run:
                     runpy.run_path(str(script))
                     self.assertEqual(os.environ, inherited)
+                    # These native checks run even when Python optimization is enabled.
+                    self.assertEqual(api.mpv_set_option_string.call_count, 5)
+                    api.mpv_initialize.assert_called_once_with(1)
+                    self.assertEqual([x.args[0] for x in api.avfilter_get_by_name.call_args_list],
+                                     [b"astats", b"equalizer"])
                 verify, cargo = run.call_args_list
                 self.assertEqual(verify.args[0][-1], "--verify-engine")
                 self.assertEqual(verify.kwargs["env"]["YAMUSIC_NO_REPORT"], "1")

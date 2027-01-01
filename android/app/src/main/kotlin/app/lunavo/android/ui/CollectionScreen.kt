@@ -47,9 +47,13 @@ fun CollectionScreen(
     onOpenDownloaded: () -> Unit,
     onOpenPlaylist: (Playlist) -> Unit,
     onOpenQueue: (() -> Unit)? = null,
+    onHistory: () -> Unit,
+    onExclusions: () -> Unit,
 ) {
     val playlists by library.playlists.collectAsStateWithLifecycle()
     val liked by library.liked.collectAsStateWithLifecycle()
+    val missing by library.likedList.missing.collectAsStateWithLifecycle()
+    val likedCount = liked.size + missing.first + missing.second
     val notice by library.notice.collectAsStateWithLifecycle()
     val loading by library.playlistsLoading.collectAsStateWithLifecycle()
     val loadError by library.playlistsError.collectAsStateWithLifecycle()
@@ -65,7 +69,7 @@ fun CollectionScreen(
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val paired = showSaved && maxWidth >= 280.dp && androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.35f
                 val likes: @Composable (Modifier) -> Unit = { modifier ->
-                    CollectionCard("Мне нравится", if (liked.isEmpty()) "Любимые треки" else tracksCount(liked.size), "favorite", colors.primaryContainer, colors.onPrimaryContainer,
+                    CollectionCard("Мне нравится", if (likedCount == 0) "Любимые треки" else tracksCount(likedCount), "favorite", colors.primaryContainer, colors.onPrimaryContainer,
                         colors.primary, colors.onPrimary, onOpenLiked, modifier)
                 }
                 val downloads: @Composable (Modifier) -> Unit = { modifier ->
@@ -86,6 +90,8 @@ fun CollectionScreen(
                 }
             }
         }
+        item(key = "history") { Entry("История", "Недавно прослушанные треки", onHistory) { PlaylistBadge("history") } }
+        item(key = "exclusions") { Entry("Исключённые исполнители", "Настройки рекомендаций", onExclusions) { PlaylistBadge("person") } }
         item(key = "playlists") {
             Text("Плейлисты", Modifier.padding(top = 12.dp, bottom = 2.dp), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         }
@@ -132,8 +138,8 @@ private fun Entry(title: String, subtitle: String, onClick: () -> Unit, modifier
         leading()
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Symbol("chevron_right", size = 22.dp, tint = colors.onSurfaceVariant)
         Spacer(Modifier.width(4.dp))

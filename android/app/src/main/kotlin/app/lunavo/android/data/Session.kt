@@ -2,6 +2,7 @@ package app.lunavo.android.data
 
 import android.os.Build
 import app.lunavo.android.api.ApiException
+import app.lunavo.android.api.catalogId
 import app.lunavo.android.api.YandexApi
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
@@ -51,11 +52,12 @@ class Session(
         _state.value = AuthState.Checking
         val token = withContext(Dispatchers.IO) { store.load() }
         if (token == null) {
+            api.token = null
             _state.value = AuthState.SignedOut()
             return@attempt
         }
         val known = withContext(Dispatchers.IO) { store.account }?.let {
-            runCatching { Json.decodeFromString(Account.serializer(), it) }.getOrNull()
+            runCatching { Json.decodeFromString(Account.serializer(), it) }.getOrNull()?.takeIf { catalogId(it.uid) }
         }
         if (known == null) {
             signIn(token, save = false)

@@ -123,13 +123,20 @@ fun TrackListScreen(
     focusTrackId: String = "",
     savedPage: Boolean = false,
     onDeletePlaylist: (() -> Unit)? = null,
+    automaticRefresh: Boolean = false,
 ) {
     val all by list.tracks.collectAsStateWithLifecycle()
+    val missing by list.missing.collectAsStateWithLifecycle()
+    val total = all.size + missing.first + missing.second
     val loading by list.loading.collectAsStateWithLifecycle()
     val error by list.error.collectAsStateWithLifecycle()
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val tracks = remember(all, query) { filterTracks(all, query) }
+    val playable = remember(tracks) { tracks.filter { it.available } }
+    val historyKeys = remember(tracks, automaticRefresh) {
+        if (automaticRefresh) historyRowKeys(tracks.map { it.fullId }) else emptyList()
+    }
     val filtering = query.isNotBlank()
 
     val listState = rememberLazyListState()
@@ -172,22 +179,26 @@ fun TrackListScreen(
                                 }
                                 Text(when {
                                     all.isEmpty() && loading -> "Загружаем…"
-                                    else -> listOf(subtitle, tracksCount(all.size), totalDuration(all)).filter { it.isNotEmpty() }.joinToString(" · ")
+                                    else -> listOf(subtitle, tracksCount(total), totalDuration(all)).filter { it.isNotEmpty() }.joinToString(" · ")
                                 }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (missing.first > 0) Text("Не удалось загрузить: ${tracksCount(missing.first)}",
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (missing.second > 0) Text("Недоступно: ${tracksCount(missing.second)}",
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                         if (all.isNotEmpty()) {
                             Spacer(Modifier.height(2.dp))
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 val padding = PaddingValues(start = 12.dp, end = 16.dp)
-                                Button(onClick = { player.play(tracks, 0, context) }, enabled = tracks.isNotEmpty(), contentPadding = padding) {
+                                Button(onClick = { if (playable.isNotEmpty()) player.play(playable, 0, context) }, enabled = playable.isNotEmpty(), contentPadding = padding) {
                                     Symbol("play_arrow", size = 18.dp, filled = true)
                                     Spacer(Modifier.width(6.dp))
                                     Text("Слушать")
                                 }
                                 FilledTonalButton(
-                                    onClick = { player.play(tracks, tracks.indices.random(), context, shuffle = true) },
-                                    enabled = tracks.isNotEmpty(),
+                                    onClick = { if (playable.isNotEmpty()) player.play(playable, playable.indices.random(), context, shuffle = true) },
+                                    enabled = playable.isNotEmpty(),
                                     contentPadding = padding,
                                 ) {
                                     Symbol("shuffle", size = 18.dp)
@@ -222,9 +233,9 @@ fun TrackListScreen(
                 }
                 when {
                     error.isNotEmpty() -> item(key = "error") {
-                        EmptyState("cloud_off", "Не удалось загрузить", Modifier.fillMaxWidth().padding(top = 24.dp), text = error, actionText = "Повторить", onAction = onRetry)
+                        EmptyState("cloud_off", if (automaticRefresh && all.isNotEmpty()) "История пока не обновилась" else "Не удалось загрузить", Modifier.fillMaxWidth().padding(top = 24.dp), text = error, actionText = if (automaticRefresh) "" else "Повторить", onAction = onRetry)
                     }
-                    all.isEmpty() && !loading -> item(key = "empty") {
+                    total == 0 && !loading -> item(key = "empty") {
                         EmptyState(emptyIcon, emptyTitle, Modifier.fillMaxWidth().padding(top = 24.dp), text = emptyText, shape = heroShape)
                     }
                     filtering && tracks.isEmpty() -> item(key = "nothing") {
@@ -237,10 +248,10 @@ fun TrackListScreen(
                         )
                     }
                 }
-                itemsIndexed(tracks, key = { index, track -> "$index:${track.fullId}" }) { index, track ->
+                itemsIndexed(tracks, key = { index, track -> if (automaticRefresh) historyKeys[index] else "$index:${track.fullId}" }) { index, track ->
                     TrackRow(
                         track = track,
-                        current = track.id == playerState.track?.id,
+                        current = track.fullId == playerState.track?.fullId,
                         onClick = { player.play(tracks, index, context) },
                         number = if (numbered) index + 1 else null,
                         modifier = Modifier.animateItem(),
@@ -359,12 +370,10 @@ private fun FlowRowScope.DownloadButton(tracks: List<Track>, downloads: Download
         Text(visibleStatus, Modifier.padding(start = 4.dp).align(Alignment.CenterVertically), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
     }
     if (confirmRemove) {
-        AlertDialog(
-            onDismissRequest = { confirmRemove = false }, title = { Text("Удалить скачанное?") },
-            text = { Text("Файлы этих треков (${tracksCount(ready)}) будут удалены с телефона. Сами треки останутся в коллекции.") },
-            confirmButton = { TextButton(onClick = { confirmRemove = false; downloads.remove(plan.saved) }) { Text("Удалить") } },
-            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Отмена") } },
-        )
+        LunavoDialog("Удалить скачанное?", "Удалить", onConfirm = { confirmRemove = false; downloads.remove(plan.saved) },
+            onDismiss = { confirmRemove = false }, destructive = true) {
+            Text("Файлы этих треков (${tracksCount(ready)}) будут удалены с телефона. Сами треки останутся в коллекции.")
+        }
     }
 }
 
@@ -392,7 +401,7 @@ fun TrackRow(
     val library = LocalLibrary.current
     val menu = LocalTrackMenu.current
     val haptics = LocalHapticFeedback.current
-    val liked = library?.likedIds?.collectAsStateWithLifecycle()?.value?.contains(track.id) == true
+    val liked = library?.likedIds?.collectAsStateWithLifecycle()?.value?.let(track::isLiked) == true
     val highlight by animateColorAsState(
         when { focused -> colors.tertiaryContainer; current -> colors.secondaryContainer; else -> colors.surfaceContainerLow },
         tween(if (focused) Motion.EffectsDefault else 600), label = "current",

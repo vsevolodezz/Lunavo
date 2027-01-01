@@ -58,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import app.lunavo.android.data.Catalog
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -95,6 +96,9 @@ import app.lunavo.android.ui.activeRouteKeys
 import app.lunavo.android.ui.homeFeedbackInset
 import app.lunavo.android.data.showOfflineSettings
 import app.lunavo.android.ui.SearchScreen
+import app.lunavo.android.ui.DiscoveryTracks
+import app.lunavo.android.ui.DiscoveryArtists
+import app.lunavo.android.ui.RoomAccess
 import app.lunavo.android.ui.SettingsScreen
 import app.lunavo.android.ui.Shapes
 import app.lunavo.android.ui.Symbol
@@ -133,7 +137,7 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                     CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
                         when (val state = auth) {
-                            is AuthState.SignedIn -> key(state.account.uid) { Home(app, playerState, direction) }
+                            is AuthState.SignedIn -> key(state.account.uid, app.api.authEpoch) { Home(app, app.catalogs.get(state.account.uid, app.api.authEpoch), playerState, direction) }
                             else -> LoginScreen(state, app.session)
                         }
                     }
@@ -205,7 +209,7 @@ private data class Shown(val tab: Tab, val page: String, val depth: Int, val rou
  * атмосферный фон: размытая обложка играющего трека слабым цветным свечением.
  */
 @Composable
-private fun Home(app: App, playerState: PlayerState, direction: Int) {
+private fun Home(app: App, catalog: Catalog, playerState: PlayerState, direction: Int) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var playerTab by rememberSaveable { mutableStateOf("") }
     var origin by remember { mutableStateOf(Offset.Zero) }
@@ -332,10 +336,10 @@ private fun Home(app: App, playerState: PlayerState, direction: Int) {
                                 Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
                                     if (shown.tab != Tab.Search || (!keyboardVisible && !shortSearch)) PageTitle(shown.tab.title)
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        Page(app, playerState, shown.tab, shown.page, PaddingValues(bottom = padding.calculateBottomPadding()), pagePush, pagePop, menuActions.openQueue)
+                                        Page(app, catalog, playerState, shown.tab, shown.page, PaddingValues(bottom = padding.calculateBottomPadding()), pagePush, pagePop, menuActions.openQueue)
                                     }
                                 }
-                            } else Page(app, playerState, shown.tab, shown.page, padding, pagePush, pagePop, menuActions.openQueue)
+                            } else Page(app, catalog, playerState, shown.tab, shown.page, padding, pagePush, pagePop, menuActions.openQueue)
                         }
                     }
                 }
@@ -401,6 +405,7 @@ private fun Home(app: App, playerState: PlayerState, direction: Int) {
 @Composable
 private fun Page(
     app: App,
+    catalog: Catalog,
     playerState: PlayerState,
     tab: Tab,
     page: String,
@@ -421,6 +426,10 @@ private fun Page(
             PageTitle("Очередь", onBack = pop)
             QueuePane(app.player, playerState, heading = false, contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = padding.calculateBottomPadding() + 16.dp))
         }
+        page == "history" || page.startsWith("similar-tracks:") -> DiscoveryTracks(app, playerState, page, padding, pop)
+        page == "excluded-artists" || page.startsWith("similar-artists:") || page.startsWith("exclude-artist:") ->
+            DiscoveryArtists(app, page, padding, push, pop)
+        page == "wave-rooms" -> RoomAccess(app, padding, pop)
         page == PAGE_LIKED -> TrackListScreen(
             title = "Мне нравится",
             list = app.library.likedList,
@@ -498,7 +507,7 @@ private fun Page(
         page.startsWith(PAGE_ALBUM) -> {
             // album:ID или album:ID#TRACK — «Перейти к треку» из меню
             val id = page.removePrefix(PAGE_ALBUM).substringBefore('#')
-            val data = remember(id) { app.catalog.album(id) }
+            val data = remember(id) { catalog.album(id) }
             val album by data.info.collectAsStateWithLifecycle()
             TrackListScreen(
                 title = album?.let { it.title + if (it.version.isNotEmpty()) " (${it.version})" else "" }.orEmpty(),
@@ -516,7 +525,7 @@ private fun Page(
                 player = app.player,
                 playerState = playerState,
                 contentPadding = padding,
-                onRetry = { app.catalog.album(id, reload = true) },
+                onRetry = { catalog.album(id, reload = true) },
                 onBack = pop,
                 downloads = app.downloads,
                 focusTrackId = page.substringAfter('#', ""),
@@ -525,19 +534,20 @@ private fun Page(
         page.startsWith(PAGE_ARTIST) -> {
             val id = page.removePrefix(PAGE_ARTIST)
             ArtistScreen(
-                data = remember(id) { app.catalog.artist(id) },
+                data = remember(id) { catalog.artist(id) },
                 player = app.player,
                 playerState = playerState,
                 contentPadding = padding,
-                onRetry = { app.catalog.artist(id, reload = true) },
+                onRetry = { catalog.artist(id, reload = true) },
                 onBack = pop,
                 onOpenAlbum = { push(PAGE_ALBUM + it.id) },
+                onSimilar = { push("similar-artists:$id") }, onRecommendations = { push("exclude-artist:$id") },
             )
         }
-        tab == Tab.Wave -> WaveScreen(app.wave, app.player, playerState, padding)
+        tab == Tab.Wave -> WaveScreen(app.wave, app.player, playerState, padding) { push("wave-rooms") }
         tab == Tab.Account -> SettingsScreen(app, padding)
         tab == Tab.Search -> SearchScreen(
-            catalog = app.catalog,
+            catalog = catalog,
             player = app.player,
             playerState = playerState,
             contentPadding = padding,
@@ -548,6 +558,7 @@ private fun Page(
             library = app.library,
             contentPadding = padding,
             onOpenLiked = { push(PAGE_LIKED) },
+            onHistory = { push("history") }, onExclusions = { push("excluded-artists") },
             downloadedCount = downloaded.size,
             showSaved = showOfflineSettings(canSaveNew, downloaded.size, pending.size),
             onOpenDownloaded = { push(PAGE_DOWNLOADED) },

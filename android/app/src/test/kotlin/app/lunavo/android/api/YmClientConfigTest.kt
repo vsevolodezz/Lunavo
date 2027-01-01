@@ -74,8 +74,11 @@ class YmClientConfigTest {
         val c = fixtureYmConfig()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
-            val form = req.body as FormBody
-            val fields = (0 until form.size).associate { form.name(it) to form.value(it) }
+            val form = okio.Buffer().also { req.body!!.writeTo(it) }.readUtf8()
+            val fields = form.split('&').associate { field ->
+                fun decode(value: String) = java.net.URLDecoder.decode(value, "UTF-8")
+                decode(field.substringBefore('=')) to decode(field.substringAfter('='))
+            }
             assertEquals("POST", req.method)
             assertEquals(c.clientId, fields["client_id"])
             when (req.url.encodedPath) {

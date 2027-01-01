@@ -165,9 +165,9 @@ internal fun TrackCard(track: Track, state: PlayerState, app: App, open: Boolean
                 if (layout.volume == CardVolume.Separate) MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false)
             }
         }
-        if (showVolume) AlertDialog(onDismissRequest = { showVolume = false }, title = { Text("Громкость") },
-            text = { MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false) },
-            confirmButton = { TextButton(onClick = { showVolume = false }) { Text("Готово") } })
+        if (showVolume) LunavoDialog("Громкость", "Готово", { showVolume = false }, { showVolume = false }, cancel = null) {
+            MediaVolumeSlider(volume, Modifier.fillMaxWidth(), compact = false)
+        }
     }
 }
 
@@ -329,7 +329,7 @@ internal fun FeedbackRow(track: Track, app: App) {
     val likedIds by app.library.likedIds.collectAsStateWithLifecycle()
     Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
         LikeButton(track, app.library, Modifier.size(48.dp).semantics {
-            contentDescription = if (track.id in likedIds) "Убрать отметку Мне нравится" else "Мне нравится"
+            contentDescription = if (track.isLiked(likedIds)) "Убрать отметку Мне нравится" else "Мне нравится"
         }, size = 26.dp)
         IconButton(onClick = { app.library.dislike(track); app.player.next() }, modifier = Modifier.size(48.dp)
             .semantics { contentDescription = "Не рекомендовать" }) { Symbol("thumb_down", size = 26.dp) }
@@ -353,7 +353,7 @@ internal fun CardActions(
     val offline = offlineControl(offlinePlan(listOf(track), saved.keys, queued.map { it.id }.toSet()) { id ->
         permission.enabled && catalog?.entry(id)?.downloadAllowed == true
     }, checking = checking)
-    val liked = track.id in likedIds
+    val liked = track.isLiked(likedIds)
     val actions = buildList {
         add(CardAction("shuffle", "Перемешать", state.shuffle, !state.wave, app.player::toggleShuffle))
         add(CardAction("favorite", if (liked) "Убрать отметку Мне нравится" else "Мне нравится", liked) { app.library.toggleLike(track) })

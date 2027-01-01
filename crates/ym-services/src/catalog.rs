@@ -154,7 +154,9 @@ impl SearchBest {
             "album" => serde_json::from_value(value).ok().map(|a| SearchBest::Album(AlbumItem::from_album(&a))),
             "artist" => serde_json::from_value(value).ok().map(|a| SearchBest::Artist(ArtistItem::from_artist(&a))),
             "playlist" => {
-                serde_json::from_value(value).ok().map(|p| SearchBest::Playlist(PlaylistItem::from_playlist(&p)))
+                serde_json::from_value::<models::Playlist>(value).ok()
+                    .filter(|p|!p.is_collective())
+                    .map(|p| SearchBest::Playlist(PlaylistItem::from_playlist(&p)))
             }
             _ => None,
         }
@@ -183,18 +185,23 @@ impl SearchResults {
         fn total<T>(block: &Option<models::SearchBlock<T>>) -> i64 {
             block.as_ref().and_then(|b| b.total).unwrap_or(0)
         }
+        let hidden:std::collections::HashSet<_>=results(&search.playlists).filter(|p|p.is_collective())
+            .filter_map(|p|Some((p.owner_uid()?,p.kind?))).collect();
+        let best=search.best.as_ref().and_then(SearchBest::from_api).filter(|best|
+            !matches!(best,SearchBest::Playlist(p) if hidden.contains(&(p.uid,p.kind))));
         SearchResults {
             tracks: results(&search.tracks).map(TrackItem::from_track).collect(),
             albums: results(&search.albums).map(AlbumItem::from_album).collect(),
             artists: results(&search.artists).map(ArtistItem::from_artist).collect(),
-            playlists: results(&search.playlists).map(PlaylistItem::from_playlist).collect(),
+            playlists: results(&search.playlists).filter(|p|!p.is_collective()&&!p.owner_uid().zip(p.kind).is_some_and(|key|hidden.contains(&key)))
+                .map(PlaylistItem::from_playlist).collect(),
             totals: SearchTotals {
                 tracks: total(&search.tracks),
                 albums: total(&search.albums),
                 artists: total(&search.artists),
                 playlists: total(&search.playlists),
             },
-            best: search.best.as_ref().and_then(SearchBest::from_api),
+            best,
         }
     }
 }
@@ -289,4 +296,21 @@ mod tests {
         let best = models::SearchBest { kind: Some("track".into()), result: None };
         assert!(SearchBest::from_api(&best).is_none());
     }
+}
+
+#[test]
+fn search_excludes_collaborative_playlists_but_keeps_public_ordinary_ones(){
+    let search:models::Search=serde_json::from_value(serde_json::json!({
+        "best":{"type":"playlist","result":{"uid":99,"kind":12,"title":"sparse"}},
+        "playlists":{"total":4,"results":[
+            {"uid":99,"kind":12,"title":"sparse"},
+            {"uid":99,"kind":12,"title":"joint","collective":true},
+            {"uid":99,"kind":13,"title":"public","collective":false},
+            {"uid":12,"kind":14,"title":"joined","coauthors":[99]}
+        ]}
+    })).unwrap();
+    let result=SearchResults::from_api(&search);
+    assert!(result.best.is_none());
+    assert_eq!(result.playlists.len(),1);
+    assert_eq!(result.playlists[0].title,"public");
 }

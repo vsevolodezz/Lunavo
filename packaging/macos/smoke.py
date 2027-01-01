@@ -17,22 +17,27 @@ mpv.mpv_initialize.restype = c_int
 mpv.mpv_terminate_destroy.argtypes = [c_void_p]
 mpv.mpv_terminate_destroy.restype = None
 handle = mpv.mpv_create()
-assert handle, "mpv_create failed"
+if not handle:
+    raise RuntimeError("mpv_create failed")
 try:
     for name, value in ((b"ao", b"null"), (b"vid", b"no"), (b"config", b"no"),
                         (b"load-scripts", b"no"), (b"tls-verify", b"yes")):
-        assert mpv.mpv_set_option_string(handle, name, value) >= 0, name
-    assert mpv.mpv_initialize(handle) >= 0, "could not initialize libmpv"
+        if mpv.mpv_set_option_string(handle, name, value) < 0:
+            raise RuntimeError(f"libmpv rejected test option: {name!r}")
+    if mpv.mpv_initialize(handle) < 0:
+        raise RuntimeError("could not initialize libmpv")
 finally:
     mpv.mpv_terminate_destroy(handle)
 
 filters = sorted(frameworks.glob("libavfilter*.dylib"))
-assert len(filters) == 1, filters
+if len(filters) != 1:
+    raise RuntimeError(f"expected exactly one libavfilter, found: {filters}")
 avfilter = CDLL(str(filters[0]))
 avfilter.avfilter_get_by_name.argtypes = [c_char_p]
 avfilter.avfilter_get_by_name.restype = c_void_p
 for name in (b"astats", b"equalizer"):
-    assert avfilter.avfilter_get_by_name(name), name
+    if not avfilter.avfilter_get_by_name(name):
+        raise RuntimeError(f"missing audio filter: {name!r}")
 print("Mounted DMG: libmpv initializes, astats and equalizer available.")
 
 # Exercise the packaged application's real library discovery, not a configured

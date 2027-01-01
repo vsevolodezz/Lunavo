@@ -29,4 +29,13 @@ class PlaybackLifetimeTest {
         assertFalse(old.active)
         reopened.close()
     }
+    @Test fun clearQueueOnLogoutOrAccountSwitchNotOnQuietValidation() {
+        val owner = PlaybackOwner(null)
+        assertFalse(owner.update("1", false))
+        assertFalse(owner.update(null, false))
+        assertFalse(owner.update("1", false))
+        assertTrue(owner.update("2", false))
+        assertTrue(owner.update(null, true))
+        assertFalse(owner.update(null, true))
+    }
 }

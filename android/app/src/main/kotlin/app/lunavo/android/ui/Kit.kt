@@ -273,17 +273,21 @@ fun TopBar(title: String, showTitle: Boolean = true, onBack: (() -> Unit)? = nul
 
 /** Общая шапка четырёх корневых экранов: неподвижный заголовок и знак Lunavo. */
 @Composable
-fun PageTitle(text: String, modifier: Modifier = Modifier, onBack: (() -> Unit)? = null, action: (@Composable () -> Unit)? = null) {
-    Row(modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 18.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (onBack != null) IconButton(onClick = onBack, modifier = Modifier.size(48.dp).semantics { contentDescription = "Назад" }) {
-            Symbol("chevron_left", size = 28.dp)
+fun PageTitle(text: String, modifier: Modifier = Modifier, onBack: (() -> Unit)? = null, maxLines: Int = 1, action: (@Composable () -> Unit)? = null) {
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxWidth()) {
+        val detail = if (maxLines > 1) detailTitleLayout(maxWidth.value, androidx.compose.ui.platform.LocalDensity.current.fontScale) else null
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 18.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (onBack != null) IconButton(onClick = onBack, modifier = Modifier.size(48.dp).semantics { contentDescription = "Назад" }) {
+                Symbol("chevron_left", size = 28.dp)
+            }
+            Text(text, Modifier.weight(1f), fontSize = (detail?.fontSp ?: (if (onBack == null) 32 else 28)).sp,
+                lineHeight = (if (detail?.fontSp == 22) 28 else 38).sp, fontWeight = FontWeight.Bold,
+                maxLines = detail?.lines ?: maxLines, overflow = TextOverflow.Ellipsis)
+            if (action != null) action()
+            else if (detail?.showMark != false) Image(painterResource(R.drawable.lunavo_mark), contentDescription = null,
+                modifier = Modifier.size(30.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Fit)
         }
-        Text(text, Modifier.weight(1f), fontSize = if (onBack == null) 32.sp else 28.sp, lineHeight = 38.sp, fontWeight = FontWeight.Bold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (action != null) action()
-        else Image(painterResource(R.drawable.lunavo_mark), contentDescription = null,
-            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Fit)
     }
 }
 
@@ -409,7 +413,7 @@ fun WavyDivider(modifier: Modifier = Modifier) {
 fun LikeButton(track: Track?, library: Library, modifier: Modifier = Modifier, size: Dp = 24.dp, tintOverride: Color? = null) {
     val colors = MaterialTheme.colorScheme
     val likedIds by library.likedIds.collectAsStateWithLifecycle()
-    val liked = track != null && track.id in likedIds
+    val liked = track != null && track.isLiked(likedIds)
     val scale = remember { Animatable(1f) }
     var seen by remember(track?.id) { mutableStateOf(liked) }
     LaunchedEffect(liked) {

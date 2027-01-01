@@ -18,3 +18,12 @@ internal class PlaybackLifetime {
         if (!active) throw IOException("Воспроизведение завершено")
     }
 }
+
+internal class PlaybackOwner(private var uid: String?) {
+    fun update(next: String?, signedOut: Boolean): Boolean {
+        if (next == null && !signedOut) return false
+        val changed = uid != null && uid != next
+        uid = next
+        return changed
+    }
+}

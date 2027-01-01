@@ -1,4 +1,5 @@
 #include "Visual.h"
+#include "DialogLayout.h"
 #include "SystemVolume.h"
 #include "BackdropMath.h"
 #include "ThemeTransition.h"
@@ -9,23 +10,33 @@
 #include <assert.h>
 #include <math.h>
 int main(void){
+  // Scrolled bodies must never push a dialog action outside the viewport.
+  for(int w=280;w<=900;w+=11)for(int h=100;h<=900;h+=17)for(int a=1;a<=3;a++)for(int stack=0;stack<=1;stack++){
+    LunavoDialogLayout g=dialogLayout(w,h,1800,a,stack);
+    assert(g.width<=460&&g.width+24<=w&&g.cardHeight+24<=h&&g.inner>0);
+    assert(g.bodyH>=0&&g.pad+g.bodyH<g.footerY);
+    double bottom=g.footerY+48+(g.stacked?(a-1)*56:0);assert(bottom+g.pad==g.contentHeight);
+    if(g.wholeScroll){assert(g.bodyH==1800&&g.cardHeight<g.contentHeight);}
+    else assert(g.contentHeight==g.cardHeight&&g.bodyH>=44);
+  }
   // The selected row, actual current track, queue and download flags determine
   // the actions. A saved item must never also offer a new download.
   for(int flags=0;flags<128;flags++){
     TrackMenuContext c={flags&1,flags&2,flags&4,flags&8,flags&16,flags&32,flags&64};
-    TrackMenuPlan p=trackMenuPlan(c);int seen=0,last=-1;
-    assert(p.count>0&&p.count<=13);
+    TrackMenuPlan p=trackMenuPlan(c);unsigned long long seen=0;int last=-1;
+    assert(p.count>0&&p.count<=16);
     for(int i=0;i<p.count;i++){
-      TrackMenuEntry e=p.entries[i];int bit=1<<e.action;assert(!(seen&bit)&&e.group>=last);seen|=bit;last=e.group;
+      TrackMenuEntry e=p.entries[i];unsigned long long bit=1ULL<<e.action;assert(!(seen&bit)&&e.group>=last);seen|=bit;last=e.group;
     }
-    assert(!!(seen&(1<<MenuPlay))==!c.current);
-    assert(!!(seen&(1<<MenuRepeat))==!!c.current);
-    assert(!!(seen&(1<<MenuRemoveQueue))==(!c.current&&!!c.queued));
-    assert(!!(seen&(1<<MenuQueue))==!!c.hasPlayback);
-    assert(!!(seen&(1<<MenuSave))==(!c.saving&&!c.saved&&!!c.canSave));
-    assert(!!(seen&(1<<MenuRemoveSaved))==(!c.saving&&!!c.saved));
-    assert(!!(seen&(1<<MenuCancelSave))==!!c.saving);
-    for(int a=MenuPinWave;a<=MenuArtist;a++)assert(!!(seen&(1<<a))==!!c.accountTrack);
+    assert(!!(seen&(1ULL<<MenuPlay))==!c.current);
+    assert(!!(seen&(1ULL<<MenuRepeat))==!!c.current);
+    assert(!!(seen&(1ULL<<MenuRemoveQueue))==(!c.current&&!!c.queued));
+    assert(!!(seen&(1ULL<<MenuQueue))==!!c.hasPlayback);
+    assert(!!(seen&(1ULL<<MenuSave))==(!c.saving&&!c.saved&&!!c.canSave));
+    assert(!!(seen&(1ULL<<MenuRemoveSaved))==(!c.saving&&!!c.saved));
+    assert(!!(seen&(1ULL<<MenuCancelSave))==!!c.saving);
+    for(int a=MenuPinWave;a<=MenuArtist;a++)assert(!!(seen&(1ULL<<a))==!!c.accountTrack);
+    for(int a=MenuSimilarTracks;a<=MenuDislikeArtist;a++)assert(!!(seen&(1ULL<<a))==!!c.accountTrack);
   }
   assert(trackRepeatMode(-1,1)==RepeatOne&&trackRepeatMode(-1,0)==RepeatOff);
   assert(trackRepeatMode(99,1)==RepeatOff&&trackRepeatMode(RepeatAll,0)==RepeatAll);

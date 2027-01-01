@@ -21,10 +21,6 @@ impl Window {
         unsafe {
             ShowWindowAsync(self.handle as _, SW_RESTORE);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(main) = objc2::MainThreadMarker::new() {
-            objc2_app_kit::NSApplication::sharedApplication(main).unhide(None);
-        }
         raise(&self.ctx)
     }
     fn quit(&self) {
@@ -74,10 +70,19 @@ fn tray(test: bool) -> anyhow::Result<TrayIcon> {
     ] {
         menu.append(&MenuItem::with_id(id, label, true, None))?;
     }
+    #[cfg(windows)]
     let img = image::load_from_memory(include_bytes!("../../../assets/tray.png"))
-        .expect("tray icon")
-        .into_rgba8();
-    let icon = Icon::from_rgba(img.into_raw(), 24, 24)?;
+        .expect("tray icon").into_rgba8();
+    #[cfg(target_os = "macos")]
+    let img = {
+        // tray-icon draws 18 logical points in the macOS menu bar. Use 2x
+        // pixels from the existing sharp brand mark on Retina displays.
+        let source = image::load_from_memory(include_bytes!("../../../assets/mark.png"))
+            .expect("tray icon").into_rgba8();
+        image::imageops::resize(&source, 36, 36, image::imageops::FilterType::Lanczos3)
+    };
+    let (width, height) = img.dimensions();
+    let icon = Icon::from_rgba(img.into_raw(), width, height)?;
     #[cfg(windows)]
     let quit = if test {
         unsafe { GetMenuItemID(menu.hpopupmenu() as _, 4) }
@@ -105,6 +110,19 @@ fn tray(test: bool) -> anyhow::Result<TrayIcon> {
     Ok(icon)
 }
 pub fn raise(ctx: &Context) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(main).unhide(None);
+        } else {
+            // Raising via the single-instance socket runs on a Tokio worker. AppKit
+            // must unhide the whole application on its main thread; a hidden window
+            // may not redraw to consume a queued viewport command by itself.
+            let ctx = ctx.clone();
+            dispatch2::DispatchQueue::main().exec_async(move || raise(&ctx));
+            return;
+        }
+    }
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(ViewportCommand::Focus);

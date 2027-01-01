@@ -10,9 +10,11 @@ import coil3.SingletonImageLoader
 import coil3.request.crossfade
 import app.lunavo.android.api.YandexApi
 import app.lunavo.android.data.Catalog
+import app.lunavo.android.data.CatalogSession
+import app.lunavo.android.data.AuthState
+import app.lunavo.android.data.discardLegacyCloudHistory
 import app.lunavo.android.data.Downloads
 import app.lunavo.android.data.Library
-import app.lunavo.android.data.PlayReporter
 import app.lunavo.android.data.Session
 import app.lunavo.android.data.Settings
 import app.lunavo.android.data.TokenStore
@@ -28,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 /** Общие для интерфейса и сервиса воспроизведения объекты — в одном экземпляре на процесс. */
@@ -47,9 +51,9 @@ class App : Application(), SingletonImageLoader.Factory {
     val player: PlayerConnection by lazy {
         PlayerConnection(this, { wave.cancelPendingPlayback(clearHistory = false) }, { wave.requestAfterTail(it) })
     }
-    val reporter by lazy { PlayReporter(scope, api, session, settings) }
+    internal val historyRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val wave by lazy { Wave(scope, api, session, settings, player) { tracker } }
-    val catalog by lazy { Catalog(scope, api) }
+    internal val catalogs = CatalogSession(scope) { requestScope -> Catalog(requestScope, api) }
     val lyrics by lazy { LyricsStore(scope, api, http, this) }
     val levels = LevelMeter()
 
@@ -59,6 +63,12 @@ class App : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         library.onFeedback = wave::liked // оба подписываются на вход
+        scope.launch {
+            session.state.collectLatest { auth ->
+                val uid = (auth as? AuthState.SignedIn)?.account?.uid ?: run { catalogs.clear(); return@collectLatest }
+                withContext(Dispatchers.IO) { discardLegacyCloudHistory(filesDir, uid) }
+            }
+        }
         session.start()
         updates.start()
         // Сеть появилась или сменилась (Wi-Fi вместо мобильной): продолжить скачивание, обновить библиотеку

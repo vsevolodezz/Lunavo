@@ -219,9 +219,21 @@ pub enum QueueChange {
     Remove { at: usize, count: usize },
 }
 
+/// First actual measured segment, before any accumulated positive listening report.
+#[derive(Clone, Debug)]
+pub struct HeardStart {
+    pub position_seconds:f64,
+    pub timestamp:String,
+    pub duration_seconds:f64,
+}
 /// {"track", "context"} — trackStarted в Python.
 #[derive(Clone, Debug)]
 pub struct TrackStarted {
+    pub attempt: u64,
+    pub selected_at: std::time::Instant,
+    /// Real catalog stream, not a local or unverified replacement.
+    pub catalog: bool,
+    pub heard_start:Option<HeardStart>,
     pub track: TrackItem,
     pub context: PlayContext,
 }
@@ -229,10 +241,12 @@ pub struct TrackStarted {
 /// {"track", "context", "played", "end", "natural"} — trackEnded (секунды, округление до 0,1).
 #[derive(Clone, Debug)]
 pub struct TrackEnded {
+    pub attempt: u64,
     pub track: TrackItem,
     pub context: PlayContext,
     pub played: f64,
     pub end: f64,
+    pub duration_seconds:f64,
     /// доигран сам (или переход начался ≤ 3 с до конца), а не пропущен
     pub natural: bool,
 }
@@ -251,7 +265,10 @@ pub enum PlayerEvent {
     LevelChanged,
     Queue(QueueChange),
     TrackStarted(TrackStarted),
+    /// First genuine measured audio progression for this attempt.
+    TrackAudible(TrackStarted),
     TrackEnded(TrackEnded),
+    PlaybackShutdown,
     NeedMore(FeederId),
 }
 

@@ -48,3 +48,27 @@ internal fun trackRowLayout(width: Float, fontScale: Float, numbered: Boolean): 
     val title = (withNumber - if (cover > 0) cover + 8f else 0f).coerceAtLeast(0f)
     return TrackRowLayout(cover, number, duration, stacked, title)
 }
+
+
+/** Decorative branding must not compete with long headings and accessible text sizes. */
+internal data class DetailTitleLayout(val showMark: Boolean, val lines: Int, val fontSp: Int)
+internal fun detailTitleLayout(width: Float, fontScale: Float): DetailTitleLayout {
+    val compact = width < 360f || fontScale > 1.25f
+    return DetailTitleLayout(showMark = !compact, lines = if (compact) 3 else 2, fontSp = if (compact) 22 else 28)
+}
+
+internal data class ProductDialogSize(val width: Float, val maxHeight: Float, val padding: Float)
+internal fun productDialogSize(width: Float, height: Float) = ProductDialogSize(
+    (width - 24f).coerceIn(1f,460f), (height - 24f).coerceAtLeast(1f),
+    if (width < 320f || height < 260f) 12f else 20f,
+)
+
+/** Count identical editions from the old end: new plays prepend, never renumbering old rows. */
+internal fun historyRowKeys(ids: List<String>): List<String> {
+    val count = HashMap<String, Int>()
+    return ids.asReversed().map { id ->
+        val occurrence = (count[id] ?: 0) + 1
+        count[id] = occurrence
+        "history:$id:$occurrence"
+    }.asReversed()
+}

@@ -1,11 +1,14 @@
 mod catalog;
+mod artist_actions;
+mod experiments;
+mod wave_invite;
+mod offline;
 mod design;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
 mod window;
 mod player;
 mod playlists;
-mod recent;
 mod updates;
 mod settings;
 use design::*;
@@ -29,6 +32,32 @@ pub fn run() -> anyhow::Result<()> {
     if !smoke && rt.block_on(ym_platform::single_instance::raise_running_instance()) {
         return Ok(());
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    let listener = if smoke {
+        None
+    } else {
+        match rt.block_on(ym_platform::InstanceListener::start()) {
+            Ok(listener) => Some(listener),
+            Err(ym_platform::PlatformError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse
+                || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 231))) => {
+                // Another launch may hold the Unix socket lock or the first named
+                // pipe (Windows reports ERROR_ACCESS_DENIED/ERROR_PIPE_BUSY).
+                // Give that process time to accept our raise request.
+                let raised = rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if ym_platform::single_instance::raise_running_instance().await { break; }
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                    }).await.is_ok()
+                });
+                if raised { return Ok(()); }
+                anyhow::bail!("Lunavo уже запускается или не отвечает; второй экземпляр не запущен");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let listener = if smoke {
         None
     } else {
@@ -97,10 +126,20 @@ pub fn run() -> anyhow::Result<()> {
     .with_maximized(!smoke && settings.get_bool(K::WindowMaximized));
     let viewport = match scenario.as_str() {
         "stress" => viewport.with_inner_size([375., 540.]),
+        "focus-meta-narrow" => viewport.with_inner_size([440., 620.]),
         "card" => viewport.with_inner_size([410., 560.]),
         "mini" => viewport.with_inner_size([450., window::MINI_HEIGHT]),
         "compact" => viewport.with_inner_size([680., 620.]),
         _ => viewport,
+    };
+    // Use a reproducible work area on hosted Macs. Their desktop can be
+    // smaller than the normal 1280×800 window; AppKit may constrain each new
+    // window slightly differently. This is only for the six offline QA scenes.
+    #[cfg(target_os = "macos")]
+    let viewport = if packaged_mac_dialog_scene(&scenario) {
+        viewport.with_inner_size([960., 600.]).with_resizable(false)
+    } else {
+        viewport
     };
     let result = eframe::run_native(
         "Lunavo",
@@ -114,10 +153,15 @@ pub fn run() -> anyhow::Result<()> {
                 let window = cc.egui_ctx.clone();
                 tokio::spawn(async move {
                     while listener.recv().await.is_some() {
-                        window.send_viewport_cmd(ViewportCommand::Visible(true));
-                        window.send_viewport_cmd(ViewportCommand::Minimized(false));
-                        window.send_viewport_cmd(ViewportCommand::Focus);
-                        window.request_repaint();
+                        #[cfg(target_os = "macos")]
+                        desktop::raise(&window);
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            window.send_viewport_cmd(ViewportCommand::Visible(true));
+                            window.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            window.send_viewport_cmd(ViewportCommand::Focus);
+                            window.request_repaint();
+                        }
                     }
                 });
             }
@@ -144,7 +188,29 @@ pub fn run() -> anyhow::Result<()> {
                     Some("search") => Page::Search,
                     Some("mini") => Page::Mini,
                     Some("likes") => Page::Likes,
-                    Some("playing" | "stress") => Page::Playing,
+                    Some("playing" | "stress" | "focus-meta" | "focus-meta-menu" | "focus-meta-tooltip" | "focus-meta-narrow") => Page::Playing,
+                    Some("api-rooms" | "api-rename" | "api-create" | "api-leave") => Page::Feature(experiments::Tab::Rooms),
+                    Some("api-playlist-create") => {
+                        app.catalog.playlist_dialog=Some(playlists::PlaylistDialog::smoke_create());
+                        Page::Likes
+                    }
+                    Some("api-artist-confirm") => {
+                        app.artist_taste=artist_actions::ArtistTaste::smoke_confirmation();
+                        Page::Feature(experiments::Tab::ArtistDislikes)
+                    }
+                    Some("api-history") => Page::Feature(experiments::Tab::History),
+                    Some("api-favorites") => Page::Feature(experiments::Tab::Favorites),
+                    Some("api-playlists") =>{
+                        let key=PlaylistKey{uid:12,kind:15};
+                        app.playlist=Some((key,Arc::new(vec![TrackItem{
+                            track_id:"101".into(),album_id:"201".into(),title:"Ночной трамвай".into(),
+                            artists:"Тестовый исполнитель".into(),duration_ms:212000,available:true,..Default::default()
+                        }])));
+                        Page::Playlist(key)
+                    },
+                    Some("api-history-partial" | "api-history-device") => Page::Feature(experiments::Tab::History),
+                    Some("api-history-files" | "api-saved-files") => Page::Feature(experiments::Tab::SavedFiles),
+                    Some("api-recommendations") => Page::Feature(experiments::Tab::Recommendations),
                     Some("lyrics" | "lyrics-light" | "loading" | "missing") => Page::Lyrics,
                     Some("card") => Page::Mini,
                     Some("dock") => {
@@ -175,6 +241,7 @@ enum Page {
     Settings,
     Playing,
     Mini,
+    Feature(experiments::Tab),
 }
 #[derive(Default)]
 struct Listing {
@@ -182,9 +249,11 @@ struct Listing {
     subtitle: String,
     cover: String,
     items: SearchResults,
+    favorite: Option<(ym_api::client::experiments_collection::FavoriteKind,String)>,
 }
 #[derive(Default)]
 struct Catalog {
+    scope: Option<(ym_api::YmClient,i64)>,
     search_at: Option<std::time::Instant>,
     queue_filter: Option<String>,
     filter: Option<String>,
@@ -196,6 +265,54 @@ struct Catalog {
     error: String,
     playlist_dialog: Option<playlists::PlaylistDialog>,
 }
+// Screenshot fixtures only. Counted frames can occur during egui's Area fade-in,
+// especially on fast CI runners; use a real settle interval for dialog comparisons.
+#[cfg(any(test, target_os = "macos"))]
+fn packaged_mac_dialog_scene(scene: &str) -> bool {
+    matches!(scene, "api-rooms" | "api-create" | "api-rename" | "api-leave"
+        | "api-playlist-create" | "api-artist-confirm")
+}
+
+#[derive(Default)]
+struct SmokeCapture {
+    first:Option<std::time::Instant>,
+    requested:Option<u32>,
+}
+impl SmokeCapture {
+    fn step(&mut self,scene:&str,frame:u32,now:std::time::Instant)->(bool,bool){
+        let settled_baseline = cfg!(target_os = "macos") && scene == "api-rooms";
+        if !settled_baseline && !matches!(scene,"api-create"|"api-rename"|"api-leave"|"api-playlist-create"|"api-artist-confirm"){
+            return (frame==4,frame>=8);
+        }
+        let first=*self.first.get_or_insert(now);
+        let snap=frame>=4 && self.requested.is_none() && now.saturating_duration_since(first)>=Duration::from_millis(650);
+        if snap{self.requested=Some(frame);}
+        (snap,self.requested.is_some_and(|sent|frame.saturating_sub(sent)>=6))
+    }
+}
+#[test]
+fn smoke_dialog_capture_waits_for_settled_surface_without_changing_other_scenes(){
+    let t=std::time::Instant::now();
+    for scene in ["api-create","api-rename","api-leave","api-playlist-create","api-artist-confirm"]{
+        let mut clock=SmokeCapture::default();
+        for n in 1..=10{assert_eq!(clock.step(scene,n,t+Duration::from_millis(n as u64)),(false,false));}
+        assert_eq!(clock.step(scene,11,t+Duration::from_millis(700)),(true,false));
+        assert_eq!(clock.step(scene,12,t+Duration::from_secs(1)),(false,false));
+        assert_eq!(clock.step(scene,17,t+Duration::from_secs(2)),(false,true));
+    }
+    let mut baseline = SmokeCapture::default();
+    assert!(packaged_mac_dialog_scene("api-rooms"));
+    assert_eq!(baseline.step("api-rooms", 4, t), (!cfg!(target_os = "macos"), false));
+    if cfg!(target_os = "macos") {
+        assert_eq!(baseline.step("api-rooms", 12, t + Duration::from_secs(1)), (true, false));
+        assert_eq!(baseline.step("api-rooms", 18, t + Duration::from_secs(2)), (false, true));
+    }
+    for scene in ["api-chooser","focus-meta-tooltip","lyrics","mini"]{
+        assert!(!packaged_mac_dialog_scene(scene));
+        let mut clock=SmokeCapture::default();
+        for n in 1..=9{assert_eq!(clock.step(scene,n,t),(n==4,n>=8));}
+    }
+}
 struct App {
     library_events: tokio::sync::broadcast::Receiver<ym_services::LibraryEvent>,
     likes: Option<Arc<Vec<TrackItem>>>,
@@ -206,6 +323,7 @@ struct App {
     s: Services,
     smoke: bool,
     frames: u32,
+    smoke_capture: SmokeCapture,
     page: Page,
     history: Vec<(Page, Option<Arc<Listing>>, Option<String>)>,
     normal_pos: Option<Pos2>,
@@ -220,9 +338,10 @@ struct App {
     cover_size: u32,
     dirty: bool,
     drawer: bool,
-    recent: recent::Recent,
     updates: updates::Updates,
     catalog: Catalog,
+    experimental: experiments::Experiment,
+    artist_taste: artist_actions::ArtistTaste,
     requests: tokio::sync::broadcast::Receiver<ym_services::AppRequest>,
     normal_size: Vec2,
     token: String,
@@ -252,6 +371,7 @@ impl App {
             s,
             smoke,
             frames: 0,
+            smoke_capture: Default::default(),
             page: Page::Wave,
             history: vec![],
             normal_pos,
@@ -265,14 +385,32 @@ impl App {
             cover_size: 400,
             dirty: true,
             drawer: false,
-            recent: Default::default(),
             updates: Default::default(),
             catalog: Catalog::default(),
+            artist_taste: Default::default(),
+            experimental: if smoke {
+                let scenario=std::env::args().nth(2).unwrap_or_default();
+                match scenario.as_str(){
+                    "api-rooms"=>experiments::Experiment::smoke(experiments::Tab::Rooms),
+                    "api-history"=>experiments::Experiment::smoke(experiments::Tab::History),"api-favorites"=>experiments::Experiment::smoke(experiments::Tab::Favorites),
+                    "api-playlists"=>experiments::Experiment::smoke(experiments::Tab::Favorites),"api-history-partial"=>experiments::Experiment::smoke_history_partial(),"api-history-device"=>experiments::Experiment::smoke(experiments::Tab::History),"api-history-files"|"api-saved-files"=>experiments::Experiment::smoke_saved_files(),"api-chooser"|"api-recommendations"=>experiments::Experiment::smoke(experiments::Tab::Rooms),"api-chooser-sparse"=>experiments::Experiment::smoke_sparse(),"api-rename"|"api-create"|"api-leave"=>experiments::Experiment::smoke_room_dialog(&scenario),_=>Default::default()}
+            }else{Default::default()},
             normal_size,
             token: String::new(),
             tab: 0,
             motion: Motion::default(),
         }
+    }
+    fn product_modal_open(&self)->bool {
+        self.catalog.playlist_dialog.is_some() || self.experimental.modal_open() ||
+            self.artist_taste.confirmation_open() || (!self.smoke && self.updates.visible())
+    }
+    fn product_dialogs(&mut self,ctx:&Context) {
+        // Exactly one topmost owner; do not stack a background update over a confirmation.
+        if self.catalog.playlist_dialog.is_some(){self.playlist_dialogs(ctx);}
+        else if self.experimental.modal_open(){self.feature_dialogs(ctx);}
+        else if self.artist_taste.confirmation_open(){self.artist_taste_confirmation(ctx);}
+        else if !self.smoke && self.updates.install(ctx,self.p){self.quit(ctx);}
     }
     fn request_cover(&mut self, side: u32) {
         if self.cover_size != side {
@@ -289,6 +427,7 @@ impl App {
         let _ = ctx;
     }
     fn back(&mut self) {
+        self.experimental.listen_origin=None;
         let (page, detail, filter) = self.history.pop().unwrap_or((Page::Wave, None, None));
         if let Some(detail) = detail {
             self.catalog.pending = None;
@@ -321,6 +460,7 @@ impl App {
     }
     fn push_page(&mut self, page: Page) {
         if self.page != page || page == Page::Detail {
+            self.experimental.listen_origin=None;
             if self.page != page && matches!(self.page, Page::Detail | Page::Search) {
                 self.catalog.pending = None;
                 self.catalog.error.clear();
@@ -374,9 +514,10 @@ impl App {
             (Page::Wave, "graphic_eq", "Моя волна"),
             (Page::Likes, "favorite", "Мне нравится"),
             (Page::Search, "search", "Поиск"),
+            (Page::Feature(experiments::Tab::Rooms), "account_circle", "Совместная волна"),
         ] {
             if nav_row(ui, self.p, name, label, self.page == page, short, false).select.clicked() {
-                self.go(page)
+                if let Page::Feature(tab)=page {self.open_experiment(tab)} else {self.go(page)}
             }
         }
         ui.add_space(10.);
@@ -384,9 +525,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Плейлисты").size(14.).strong().color(self.p.muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon(ui, "add", "Создать плейлист") {
-                        self.open_create_playlist(None);
-                    }
+                    if icon(ui, "add", "Создать плейлист") { self.open_create_playlist(None); }
                 });
             });
             ScrollArea::vertical()
@@ -402,7 +541,7 @@ impl App {
                         let k = PlaylistKey { uid: list.uid, kind: list.kind };
                         let label = if list.title.is_empty() { "Плейлист" } else { &list.title };
                         let row = nav_row(ui, self.p, "queue_music", label, self.page == Page::Playlist(k),
-                            false, s.library.can_edit_playlist(k));
+                            false, s.library.can_delete_playlist(k));
                         if row.delete.is_some_and(|r| r.clicked()) {
                             self.open_delete_playlist(k);
                         } else if row.select.clicked() {
@@ -492,6 +631,30 @@ fn clock(ms: i64) -> String {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+        // Offline screenshot scene: activate the real menu by its actual button geometry.
+        if self.smoke && self.frames == 2 && matches!(std::env::args().nth(2).as_deref(),Some("api-chooser"|"api-chooser-sparse")) {
+            if let Some(pos)=ctx.data(|d|d.get_temp::<Pos2>(Id::new("api-chooser-anchor"))){
+                raw.events.push(Event::PointerMoved(pos));
+                for pressed in [true,false]{raw.events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});}
+            }
+        }
+        // Synthetic native focus-player smoke scenes use the real painted hit
+        // target. Advance only the hover fixture's clock so egui's normal
+        // tooltip dwell expires before the fixed fourth-frame screenshot.
+        if self.smoke {
+            let scenario=std::env::args().nth(2);
+            if scenario.as_deref()==Some("focus-meta-tooltip") {
+                raw.time=Some(raw.time.unwrap_or_else(||ctx.input(|i|i.time))+self.frames as f64*0.35);
+            }
+            if self.frames==2 && matches!(scenario.as_deref(),Some("focus-meta-menu"|"focus-meta-tooltip")) {
+                let menu=scenario.as_deref()==Some("focus-meta-menu");
+                let key=if menu{"focus-meta-artist-anchor"}else{"focus-meta-title-anchor"};
+                if let Some(pos)=ctx.data(|d|d.get_temp::<Pos2>(Id::new(key))) {
+                    raw.events.push(Event::PointerMoved(pos));
+                    if menu {for pressed in [true,false]{raw.events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});}}
+                }
+            }
+        }
         let wheel = raw.events.iter().any(|e| {
             matches!(
                 e,
@@ -513,10 +676,11 @@ impl eframe::App for App {
         self.p.panel.to_normalized_gamma_f32()
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.poll_experiments(ctx);
+        self.poll_artist_taste(ctx);
         self.frames = self.frames.saturating_add(1);
         if !self.smoke {
             self.updates.poll(ctx);
-            if self.updates.install(ctx) { self.quit(ctx); }
         }
         #[cfg(any(windows, target_os = "macos"))]
         self.desktop.update(ctx, &self.s);
@@ -525,7 +689,8 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         } else if self.smoke {
-            if self.frames == 4 {
+            let (capture,close)=self.smoke_capture.step(&std::env::args().nth(2).unwrap_or_default(),self.frames,std::time::Instant::now());
+            if capture {
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
             ctx.input(|i| {
@@ -545,7 +710,7 @@ impl eframe::App for App {
                     }
                 }
             });
-            if self.frames >= 8 {
+            if close {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
@@ -559,9 +724,6 @@ impl eframe::App for App {
             })
         }
         let mut now = self.s.player.snapshot();
-        if !self.smoke {
-            self.recent.observe(self.s.auth.snapshot().account.map(|a| a.uid), &now);
-        }
         if self.smoke
             && matches!(
                 std::env::args().nth(2).as_deref(),
@@ -571,6 +733,10 @@ impl eframe::App for App {
                         | "playing"
                         | "mini"
                         | "stress"
+                        | "focus-meta"
+                        | "focus-meta-menu"
+                        | "focus-meta-tooltip"
+                        | "focus-meta-narrow"
                         | "lyrics"
                         | "lyrics-light"
                         | "loading"
@@ -578,6 +744,7 @@ impl eframe::App for App {
                 )
             )
         {
+            let focus_qa=std::env::args().nth(2).is_some_and(|s|s.starts_with("focus-meta"));
             let items: Vec<_> = [
                 "Ночной трамвай",
                 "Огни у реки",
@@ -591,15 +758,20 @@ impl eframe::App for App {
             .iter()
             .enumerate()
             .map(|(i, title)| TrackItem {
-                title: if i == 0 && std::env::args().nth(2).as_deref() == Some("stress") {
+                title: if i==0 && focus_qa {
+                    "Очень длинное тестовое название для проверки полной подписи и обрезки текста в плеере".into()
+                } else if i == 0 && std::env::args().nth(2).as_deref() == Some("stress") {
                     "Очень длинное название для проверки узкого окна и переноса текста".into()
                 } else {
                     title.to_string()
                 },
-                artists: "Тестовый исполнитель".into(),
+                artists: if i==0&&focus_qa {"Александра Сергеевна Константинопольская, Северный квартет, Вечерний ансамбль".into()}else{"Тестовый исполнитель".into()},
+                artist_refs: if i==0&&focus_qa {
+                    [("test-artist-a","Александра Сергеевна Константинопольская"),("test-artist-b","Северный квартет"),("test-artist-c","Вечерний ансамбль")].into_iter().map(|(id,name)|ym_api::items::ArtistRef{id:id.into(),name:name.into()}).collect()
+                }else{Vec::new()},
                 explicit: i == 0,
                 album_id: "test".into(),
-                album: "Вечерний маршрут".into(),
+                album: if i==0&&focus_qa {"Синтетический альбом для проверки интерфейса".into()}else{"Вечерний маршрут".into()},
                 track_id: format!("test-{i}"),
                 duration_ms: 212000,
                 available: true,
@@ -618,7 +790,7 @@ impl eframe::App for App {
                     now.cover_file = path.to_string_lossy().into_owned();
                 }
             }
-            if std::env::args().nth(2).as_deref() == Some("dock")
+            if focus_qa || std::env::args().nth(2).as_deref() == Some("dock")
                 || (cfg!(any(windows, target_os = "macos")) && std::env::args().nth(2).as_deref() == Some("playing")) {
                 now.codec = "S3".into();
             }
@@ -666,7 +838,7 @@ impl eframe::App for App {
                 self.normal_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
             }
         }
-        if self.catalog.playlist_dialog.is_none() { self.shortcuts(ctx); }
+        if !self.product_modal_open() { self.shortcuts(ctx); }
         self.poll();
         use ym_services::LibraryEvent;
         loop {
@@ -675,7 +847,7 @@ impl eframe::App for App {
                     self.toast = Some((std::time::Instant::now(), text))
                 }
                 Ok(LibraryEvent::Liked(_)) => self.likes = None,
-                Ok(LibraryEvent::PlaylistDeleted(key)) => {
+                Ok(LibraryEvent::PlaylistDeleted(key)|LibraryEvent::PlaylistHidden(key)) => {
                     self.history.retain(|(p, _, _)| *p != Page::Playlist(key));
                     if self.playlist.as_ref().is_some_and(|(k, _)| *k == key) { self.playlist = None; }
                     if self.page == Page::Playlist(key) { self.back(); }
@@ -716,6 +888,7 @@ impl eframe::App for App {
         self.window_chrome(ctx);
         if self.page == Page::Mini || size.y < 380. {
             CentralPanel::default().show(ctx, |ui| self.mini(ui, &now));
+            self.product_dialogs(ctx);
             return;
         }
         self.wide = size.x >= 1100.;
@@ -725,7 +898,7 @@ impl eframe::App for App {
             let reveal = ctx.animate_bool_with_time(Id::new("focus-reveal"), focus, if calm { 0. } else { 0.18 });
             if focus {
                 self.focus_player(ctx, &now, reveal);
-                self.playlist_dialogs(ctx);
+                self.product_dialogs(ctx);
                 return;
             }
         }
@@ -883,11 +1056,12 @@ impl eframe::App for App {
                 match self.page {
                     Page::Wave => self.wave(ui, &now),
                     Page::Settings => self.settings(ui),
+                    Page::Feature(tab) => self.experiment_page(ui,&now,tab),
                     Page::Playing => self.playing(ui, &now),
                     Page::Lyrics => self.lyrics(ui, &now, false),
                     _ => self.browser(ui, &now),
                 }
             });
-        self.playlist_dialogs(ctx);
+        self.product_dialogs(ctx);
     }
 }

@@ -220,6 +220,7 @@ impl Palette {
         v.widgets.hovered.weak_bg_fill = p.soft;
         v.widgets.hovered.fg_stroke.color = p.strong;
         v.window_corner_radius = CARD_RADIUS.into();
+        v.menu_corner_radius = ROW_RADIUS.into();
         style.visuals = v;
         style.interaction.tooltip_delay = 0.2;
         style.spacing.item_spacing = vec2(8., 8.);
@@ -617,13 +618,7 @@ impl Art {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette) -> Response {
-        self.draw_rounded(ui, key, size, p, cover_radius(size))
-    }
-
-    pub fn draw_rounded(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette, radius: u8) -> Response {
-        let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-        if ui.is_rect_visible(rect) {
+    fn thumbnail_texture(&mut self,key:&str)->Option<&TextureHandle> {
             if key != self.current && key.starts_with("https://") {
                 let entry = self
                     .recent
@@ -646,8 +641,26 @@ impl Art {
                     self.load(key, false);
                 }
             }
-            let tex = self.textures.get(key).and_then(|t| t.as_ref())
-                .or_else(|| if key == self.current { self.preview.as_ref() } else { None });
+        self.textures.get(key).and_then(|t|t.as_ref()).or_else(||if key==self.current{self.preview.as_ref()}else{None})
+    }
+
+    /// Same guarded thumbnail cache, but avatar has no own click target or music-note placeholder.
+    pub fn paint_avatar_at(&mut self,ui:&Ui,key:&str,rect:Rect)->bool {
+        if !ui.is_rect_visible(rect) || !trusted_avatar(key) { return false; }
+        if let Some(tex)=self.thumbnail_texture(key) {
+            Image::new(tex).corner_radius((rect.width()/2.).round() as u8).paint_at(ui,rect);
+            true
+        }else{false}
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette) -> Response {
+        self.draw_rounded(ui, key, size, p, cover_radius(size))
+    }
+
+    pub fn draw_rounded(&mut self, ui: &mut Ui, key: &str, size: f32, p: Palette, radius: u8) -> Response {
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let tex=self.thumbnail_texture(key);
             if let Some(tex) = tex {
                 // paint_at uses the entire allocated rect, including when a tiny preview is being upgraded.
                 Image::new(tex).corner_radius(radius).paint_at(ui, rect);
@@ -1116,4 +1129,19 @@ fn playlist_action_is_separate_and_header_stays_inside_narrow_layout() {
     assert!(!main && action);
     let (_, _, _, _, _, header) = render(800., vec![]);
     assert!(header.right() > 750. && header.width() == 184.);
+}
+
+/// Member-provided artwork is confined to the existing Yandex avatar CDN.
+fn trusted_avatar(key: &str) -> bool {
+    reqwest::Url::parse(key).ok().is_some_and(|url| {
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            && url.port_or_known_default() == Some(443)
+            && matches!(url.host_str(), Some("avatars.yandex.net" | "avatars.mds.yandex.net"))
+    })
+}
+#[test]
+fn member_avatar_only_uses_trusted_https_cdn() {
+    assert!(trusted_avatar("https://avatars.yandex.net/get-music-content/fixture/200x200"));
+    assert!(trusted_avatar("https://avatars.mds.yandex.net/get-music-content/fixture/200x200"));
+    for key in ["", "http://avatars.yandex.net/x", "https://avatars.yandex.net.evil.example/x", "https://evil.example/x", "https://foo.yandex.ru/x", "https://avatars.yandex.net:444/x", "https://secret@avatars.yandex.net/x", "file:///tmp/x"] { assert!(!trusted_avatar(key), "{key}"); }
 }

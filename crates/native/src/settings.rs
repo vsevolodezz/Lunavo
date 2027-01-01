@@ -426,13 +426,12 @@ impl App {
                             }
                             if ui.button("Выйти").clicked() {
                                 s.auth.sign_out();
-                                self.likes = None;
-                                self.playlist = None;
-                                self.catalog = Catalog::default()
+                                self.clear_account_views(None);
                             }
                         }
                         AuthState::SignedOut | AuthState::Error => {
                             ui.heading("Яндекс Музыка");
+                            if s.auth.logout_pending() && ui.button("Повторить выход").clicked() { s.auth.retry(); }
                             if ui.button("Войти по коду").clicked() {
                                 s.auth.start_device_login()
                             }

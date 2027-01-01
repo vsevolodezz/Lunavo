@@ -41,3 +41,12 @@ class PlaylistSafetyTest {
         assertEquals("x".repeat(PLAYLIST_NAME_LIMIT), validPlaylistName("x".repeat(PLAYLIST_NAME_LIMIT)))
     }
 }
+
+class NameParityTest {
+    @Test fun limitCountsUnicodeCodePointsNotUtf16Units() {
+        val name = "🎵".repeat(100)
+        assertEquals(100,playlistNameLength(" $name "))
+        assertEquals(name,validPlaylistName(" $name "))
+        assertNull(validPlaylistName(name + "a"))
+    }
+}

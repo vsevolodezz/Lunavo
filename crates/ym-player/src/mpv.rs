@@ -172,6 +172,18 @@ pub fn load_library(explicit: Option<&Path>) -> Result<Arc<MpvLib>, PlayerError>
     Err(PlayerError::LibraryNotFound(tried))
 }
 
+// Only .app/Contents/MacOS is a shipped macOS bundle. When it is broken,
+// report the missing bundled engine instead of loading a same-named dylib
+// from the user's working dir, /Applications, or an arbitrary loader path.
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_candidates(exe_dir: &Path) -> Option<[PathBuf; 2]> {
+    if !exe_dir.file_name().is_some_and(|name| name == "MacOS") { return None; }
+    let contents = exe_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "Contents"))?;
+    if !contents.parent()?.extension()?.to_str()?.eq_ignore_ascii_case("app") { return None; }
+    let frameworks = contents.join("Frameworks");
+    Some([frameworks.join("libmpv.2.dylib"), frameworks.join("libmpv.dylib")])
+}
+
 /// Кандидаты путей в порядке поиска (для сообщения об ошибке и тестов).
 pub fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -189,10 +201,11 @@ pub fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         #[cfg(target_os = "macos")]
-        if exe_dir.file_name().is_some_and(|name| name == "MacOS")
-            && let Some(contents) = exe_dir.parent().filter(|p| p.file_name().is_some_and(|name| name == "Contents"))
-        {
-            dirs.push(contents.join("Frameworks"));
+        if let Some(bundled) = macos_bundle_candidates(&exe_dir) {
+            // Explicit developer overrides above remain supported. Automatic
+            // bundle discovery must be self-contained even on a broken install.
+            for path in bundled { push(path); }
+            return paths;
         }
         dirs.extend(exe_dir.ancestors().take(4).map(Path::to_path_buf));
     }
@@ -526,6 +539,17 @@ mod tests {
         let mut dedup = paths.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), paths.len());
+    }
+
+    #[test]
+    fn shipped_macos_bundle_candidates_stay_inside_frameworks() {
+        let root = Path::new("/Applications/Lunavo.app/Contents/MacOS");
+        assert_eq!(macos_bundle_candidates(root).unwrap(), [
+            root.parent().unwrap().join("Frameworks/libmpv.2.dylib"),
+            root.parent().unwrap().join("Frameworks/libmpv.dylib"),
+        ]);
+        assert!(macos_bundle_candidates(Path::new("/home/build/target/debug")).is_none());
+        assert!(macos_bundle_candidates(Path::new("/tmp/Contents/MacOS")).is_none());
     }
 
     #[test]

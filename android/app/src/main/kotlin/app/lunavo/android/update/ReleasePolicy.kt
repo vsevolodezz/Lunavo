@@ -9,6 +9,9 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal object ReleasePolicy {
+    /** The stable release endpoint is never used by a preview or another package. */
+    fun updatesEnabled(packageName: String): Boolean = packageName == "app.lunavo.android"
+
     const val API = "https://api.github.com/repos/vsevolodezz/Lunavo/releases/latest"
     const val RELEASES = "https://github.com/vsevolodezz/Lunavo/releases/latest"
     const val INTERVAL_MS = 3 * 60 * 60 * 1000L

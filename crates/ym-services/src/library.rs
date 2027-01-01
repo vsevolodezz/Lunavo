@@ -17,6 +17,7 @@ use crate::serial::SerialQueue;
 use ym_api::items::{PlaylistItem, TrackItem};
 use ym_api::models::{Playlist, TrackShort};
 use ym_api::{ApiError, YmClient};
+use ym_api::client::experiments_collection::LikedSync;
 
 use crate::auth::{AuthEvent, AuthService};
 use crate::{ListChange, lock};
@@ -62,6 +63,7 @@ pub enum LibraryEvent {
     Liked(ListChange<TrackItem>),
     PlaylistTracks { key: PlaylistKey, change: ListChange<TrackItem> },
     PlaylistDeleted(PlaylistKey),
+    PlaylistHidden(PlaylistKey),
     /// likes_revision() изменился
     LikesChanged,
     /// error_text() изменился
@@ -90,29 +92,95 @@ fn bare_id(id: &str) -> &str {
     id.split(':').next().unwrap_or(id)
 }
 
+
+/// Validate server-supplied catalog IDs without guessing missing album editions.
+fn valid_liked_id(id: &str) -> bool {
+    let valid=|p:&str|!p.is_empty()&&p.len()<=32&&p.bytes().all(|c|c.is_ascii_digit())&&p.bytes().any(|c|c!=b'0');
+    let mut parts=id.split(':');
+    parts.next().is_some_and(valid)&&parts.next().is_none_or(valid)&&parts.next().is_none()
+}
+fn legacy_liked_ref(row:&TrackShort)->Option<String>{
+    let id=row.id.as_ref()?.as_str();
+    if !valid_liked_id(id){return None;}
+    let album=row.album_id.as_ref().map(|a|a.as_str()).filter(|a|!a.is_empty());
+    if let Some((_,suffix))=id.split_once(':'){
+        if album.is_some_and(|a|a!=suffix){return None;}
+        return Some(id.to_owned());
+    }
+    let result=album.map_or_else(||id.to_owned(),|a|format!("{id}:{a}"));
+    valid_liked_id(&result).then_some(result)
+}
+/// A partial catalog reply is not evidence that a like has been removed. Even
+/// an explicit unavailable flag belongs only to its proven track/album identity.
+enum LikedMetadata {
+    Playable(TrackItem),
+    Unavailable(Option<TrackItem>),
+    Missing,
+}
+
+fn liked_metadata(expected: &str, models: &[ym_api::models::Track]) -> LikedMetadata {
+    let (tid, album) = expected.split_once(':').map_or((expected, None), |(t, a)| (t, Some(a)));
+    let mut playable = None;
+    let mut unavailable = None;
+    let mut proven_unavailable = false;
+    for t in models {
+        let Some(raw) = t.id.as_ref().map(|id| id.as_str()) else { continue };
+        if !valid_liked_id(raw) || bare_id(raw) != tid { continue; }
+        if let Some(album) = album {
+            let suffix = raw.split_once(':').map(|(_, a)| a);
+            let albums = t.albums.as_deref().unwrap_or_default();
+            if suffix.is_some_and(|s| s != album)
+                || (!albums.is_empty() && !albums.iter().any(|a| a.id.as_ref().is_some_and(|id| id.as_str() == album)))
+                || (albums.is_empty() && suffix != Some(album)) {
+                continue;
+            }
+        }
+        let Some(mut item) = TrackItem::from_identity(t, tid, album) else { continue };
+        if !item.album_id.is_empty() && (!valid_liked_id(&item.album_id) || item.album_id.contains(':')) {
+            item.album_id.clear(); item.album.clear();
+        }
+        if !item.available {
+            // One unavailable edition does not prove a bare track is unavailable.
+            if album.is_none() && raw.contains(':') { continue; }
+            proven_unavailable = true;
+            if !item.title.trim().is_empty() && unavailable.is_none() { unavailable = Some(item); }
+        } else if !item.title.trim().is_empty() && playable.is_none() {
+            playable = Some(item);
+        }
+    }
+    if proven_unavailable { LikedMetadata::Unavailable(unavailable) }
+    else if let Some(item) = playable { LikedMetadata::Playable(item) }
+    else { LikedMetadata::Missing }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikedGap { Unavailable, Missing, Cached }
+
 /// Треки плейлиста в исходном порядке: у элементов без трека — дозапрошенные (по id).
 fn merge_tracks(shorts: &[TrackShort], fetched: Vec<ym_api::models::Track>) -> Vec<TrackItem> {
-    let fetched: HashMap<String, TrackItem> = fetched
-        .iter()
-        .map(TrackItem::from_track)
-        .map(|item| (item.track_id.clone(), item))
-        .collect();
-    shorts
-        .iter()
-        .filter_map(|s| match &s.track {
-            Some(track) => Some(TrackItem::from_track(track)),
-            None => fetched.get(bare_id(&s.full_id())).cloned(),
-        })
-        .collect()
+    let mut candidates:HashMap<String,Vec<ym_api::models::Track>>=HashMap::new();
+    for t in fetched{if let Some(id)=&t.id{candidates.entry(bare_id(id.as_str()).to_owned()).or_default().push(t);}}
+    shorts.iter().filter_map(|s|{
+        // A contradictory explicit reference is not repaired from unrelated metadata.
+        if s.id.is_none(){return s.track.as_ref().map(TrackItem::from_track).filter(|t|ym_api::items::catalog_identity(t).is_some());}
+        let full=legacy_liked_ref(s)?;
+        let track_id=bare_id(&full);let album=full.split_once(':').map(|(_,a)|a);
+        s.track.as_ref().and_then(|t|TrackItem::from_identity(t,track_id,album))
+            .or_else(||candidates.get(track_id)?.iter().find_map(|t|TrackItem::from_identity(t,track_id,album)))
+    }).collect()
 }
 
 fn playlist_track_index(items: &[TrackShort], track: &TrackItem, occurrence: usize) -> Option<usize> {
-    let identity = track.full_id();
-    items.iter().enumerate().filter(|(_, item)| {
-        let id = item.full_id();
-        id == identity || ((id.is_empty() || id == track.track_id) && item.track.as_ref()
-            .is_some_and(|embedded| TrackItem::from_track(embedded).full_id() == identity))
-    }).nth(occurrence).map(|(index, _)| index)
+    let identity=ym_api::items::catalog_full_id(track)?;
+    items.iter().enumerate().filter(|(_,item)|{
+        let id=legacy_liked_ref(item);
+        if id.as_deref()==Some(identity.as_str()){return true;}
+        if item.id.is_some()&&id.is_none(){return false;}
+        if id.as_ref().is_none_or(|id|id==bare_id(&identity)){
+            return item.track.as_ref().map(TrackItem::from_track).and_then(|t|ym_api::items::catalog_full_id(&t)).as_ref()==Some(&identity);
+        }
+        false
+    }).nth(occurrence).map(|(index,_)|index)
 }
 
 #[derive(Default)]
@@ -120,6 +188,12 @@ struct State {
     generation: u64,
     account_epoch: u64,
     owner: Option<i64>,
+    auth_client: Option<YmClient>,
+    sync_revision: Option<u64>,
+    liked_incomplete: bool,
+    liked_cache: Vec<TrackItem>,
+    liked_gaps: HashMap<String, LikedGap>,
+    liked_refs: Vec<String>,
     playlists: Vec<PlaylistItem>,
     playlists_loading: bool,
     deleting_playlists: HashSet<PlaylistKey>,
@@ -144,6 +218,40 @@ fn deletable_title(st: &State, account_uid: i64, key: PlaylistKey) -> Option<&st
         return None;
     }
     st.playlists.iter().find(|p| p.uid == key.uid && p.kind == key.kind).map(|p| p.title.as_str())
+}
+
+fn collective_keys<'a>(list:impl IntoIterator<Item=&'a Playlist>)->HashSet<PlaylistKey>{
+    list.into_iter().filter(|p|p.is_collective()).filter_map(|p|{
+        Some(PlaylistKey{uid:p.owner_uid()?,kind:p.kind?})
+    }).collect()
+}
+fn ordinary_playlist_items<'a>(list:impl IntoIterator<Item=&'a Playlist>)->Vec<PlaylistItem>{
+    let list:Vec<_>=list.into_iter().collect();
+    // An explicit collaboration flag in either directory takes priority over
+    // a duplicate sparse summary that omitted that flag.
+    let hidden=collective_keys(list.iter().copied());
+    let mut keys=HashSet::new();
+    list.into_iter().filter(|p|!p.is_collective()).filter_map(|p|{
+        let item=PlaylistItem::from_playlist(p);
+        let key=PlaylistKey{uid:item.uid,kind:item.kind};
+        (key.uid>0&&key.kind>0&&!hidden.contains(&key)&&keys.insert(key)).then_some(item)
+    }).collect()
+}
+fn editable(st:&State,uid:i64,key:PlaylistKey)->bool {
+    deletable_title(st,uid,key).is_some()
+}
+fn require_ordinary(playlist:&Playlist,key:PlaylistKey)->Result<(),ApiError>{
+    if playlist.is_collective(){return Err(ApiError::BadRequest{code:"unsupported-collective-playlist".into(),message:"Совместные плейлисты не поддерживаются".into()});}
+    if !playlist.matches_identity(key.uid,key.kind){return Err(ApiError::Decode("Сервер вернул другой плейлист".into()));}
+    Ok(())
+}
+
+fn hidden_by_server(e:&ApiError)->bool {e.code()==Some("unsupported-collective-playlist")}
+fn hide_unsupported_playlist(st:&mut State,ev:&dyn Fn(LibraryEvent),key:PlaylistKey){
+    st.playlists.retain(|p|p.uid!=key.uid||p.kind!=key.kind);
+    st.playlist_tracks.remove(&key);
+    ev(LibraryEvent::Playlists(ListChange::Reset(st.playlists.clone())));
+    ev(LibraryEvent::PlaylistHidden(key));
 }
 
 pub struct LibraryService {
@@ -197,10 +305,11 @@ impl LibraryService {
         let Some((client, account)) = self.auth.session() else { return };
         let Some(me) = self.me.upgrade() else { return };
         let uid = account.uid;
-        if lock(&self.state).owner != Some(uid) { self.clear(); }
+        if { let st=lock(&self.state); st.owner != Some(uid) || st.auth_client.as_ref().is_some_and(|c| !c.same_session(&client)) } { self.clear(); }
         let epoch = {
             let mut st = lock(&self.state);
             st.owner = Some(uid);
+            st.auth_client = Some(client.clone());
             st.generation += 1;
             Self::set_error_locked(&mut st, &self.events, "");
             st.playlists_loading = true;
@@ -214,11 +323,22 @@ impl LibraryService {
         self.playlists_work.run(async move {
             if !this.with_current(epoch, |_, _| {}) { return; }
             match c.users_playlists_list(uid).await {
-                Ok(list) => {
-                    let items: Vec<PlaylistItem> = list.iter().map(PlaylistItem::from_playlist).collect();
+                Ok(mut list) => {
+                    // Normal liked/public playlists remain readable. Joint playlists
+                    // are hidden locally, without modifying anything on the server.
+                    let liked = c.favorite_playlists(uid).await;
+                    if let Ok(ref more) = liked { list.extend(more.iter().cloned()); }
+                    let hidden=collective_keys(&list);
+                    let items=ordinary_playlist_items(&list);
                     this.with_current(epoch, |st, ev| {
+                        for key in hidden {
+                            if st.playlist_tracks.remove(&key).is_some()||st.playlists.iter().any(|p|p.uid==key.uid&&p.kind==key.kind){
+                                ev(LibraryEvent::PlaylistHidden(key));
+                            }
+                        }
                         st.playlists = items.into_iter().filter(|p| !st.deleted_playlists.contains(&PlaylistKey { uid: p.uid, kind: p.kind })).collect();
                         st.playlists_loading = false;
+                        if liked.is_err() { Self::set_error_locked(st,&this.events,"Понравившиеся плейлисты недоступны; показаны собственные."); }
                         ev(LibraryEvent::Playlists(ListChange::Reset(st.playlists.clone())));
                         ev(LibraryEvent::Playlists(ListChange::Loading(false)));
                     });
@@ -239,26 +359,71 @@ impl LibraryService {
     }
 
     async fn load_liked(&self, client: &YmClient, uid: i64, epoch: u64) -> Result<(), ApiError> {
-        let shorts = client.users_likes_tracks(uid).await?;
-        let ids: Vec<String> = shorts.iter().map(TrackShort::full_id).collect();
+        let rev={let st=lock(&self.state);if st.liked_incomplete{None}else{st.sync_revision}};
+        let sync = client.collection_liked_tracks(rev).await;
+        let (ids,new_rev) = match sync {
+            Ok(LikedSync::Unchanged(r)) => {
+                self.with_current(epoch, |st,ev| { st.sync_revision=Some(r); st.liked_loading=false;ev(LibraryEvent::Liked(ListChange::Loading(false))); });
+                return Ok(());
+            }
+            Ok(LikedSync::Snapshot{revision,ids}) => (ids,Some(revision)),
+            // Legacy snapshot is authoritative only when the explicit list exists.
+            Err(_) => {
+                if !self.with_current(epoch, |_,_| {}) {return Ok(());}
+                let rows=client.users_likes_tracks_library(uid).await?.tracks.ok_or_else(||ApiError::Decode("Не получен список любимых треков".into()))?;
+                let ids=rows.iter().map(legacy_liked_ref).collect::<Option<Vec<_>>>().ok_or_else(||ApiError::Decode("Некорректный ID трека в коллекции".into()))?;
+                (ids,None)
+            },
+        };
+        if ids.iter().any(|id|!valid_liked_id(id)){return Err(ApiError::Decode("Некорректный ID трека в коллекции".into()));}
+        let mut unique=HashSet::new();let ids:Vec<String>=ids.into_iter().filter(|id|unique.insert(id.clone())).collect();
+        let prior={let st=lock(&self.state);st.liked_cache.iter().chain(st.liked.iter()).cloned().collect::<Vec<_>>()};
         let mut loaded = Vec::new();
-        let progressive = lock(&self.state).liked.is_empty();
+        let mut gaps = HashMap::new();
         for chunk in ids.chunks(CHUNK) {
-            let tracks = client.tracks(chunk).await?;
-            let items: Vec<_> = tracks.iter().map(TrackItem::from_track).collect();
-            loaded.extend(items.iter().cloned());
-            if !self.with_current(epoch, |st, ev| {
-                if progressive {
-                    st.liked.extend(items.iter().cloned());
-                    st.liked_ids.extend(items.iter().map(|it| it.track_id.clone()));
-                    ev(LibraryEvent::Liked(ListChange::Append(items)));
-                    ev(LibraryEvent::LikesChanged);
+            if !self.with_current(epoch, |_,_| {}) { return Ok(()); }
+            let first = client.tracks(chunk).await;
+            let batch_failed = first.is_err();
+            let mut raw = first.unwrap_or_default();
+            // After a transport failure retry the full references; after a
+            // sparse response try the bare lookup but verify the actual album.
+            // Smaller finite retry batches isolate individual missing records.
+            let mut seen = HashSet::new();
+            let retry: Vec<String> = chunk.iter()
+                .filter(|id| matches!(liked_metadata(id, &raw), LikedMetadata::Missing))
+                .map(|id| if batch_failed { id.clone() } else { bare_id(id).to_owned() })
+                .filter(|id| seen.insert(id.clone())).collect();
+            for batch in retry.chunks(50) {
+                if !self.with_current(epoch, |_,_| {}) { return Ok(()); }
+                if let Ok(rows) = client.tracks(batch).await { raw.extend(rows); }
+            }
+            if !self.with_current(epoch, |_,_| {}) { return Ok(()); }
+            for id in chunk {
+                match liked_metadata(id, &raw) {
+                    LikedMetadata::Playable(item) => loaded.push(item),
+                    LikedMetadata::Unavailable(item) => {
+                        gaps.insert(id.clone(), LikedGap::Unavailable);
+                        if let Some(item) = item { loaded.push(item); }
+                    }
+                    LikedMetadata::Missing => {
+                        if let Some(old) = prior.iter().find(|t| t.available && if id.contains(':') { t.full_id()==*id } else { t.track_id==*id }) {
+                            loaded.push(old.clone());
+                            gaps.insert(id.clone(), LikedGap::Cached);
+                        } else { gaps.insert(id.clone(), LikedGap::Missing); }
+                    }
                 }
-            }) { return Ok(()); }
+            }
         }
         self.with_current(epoch, |st, ev| {
-            st.liked_ids = ids.iter().map(|i| bare_id(i).to_owned()).collect();
-            st.liked = loaded;
+            st.liked_ids=ids.iter().map(|i|bare_id(i).to_owned()).collect();
+            st.liked_refs=ids;
+            st.liked=loaded;
+            // Do not commit the membership revision as a fresh catalog snapshot
+            // while availability or metadata could change without a new like.
+            st.liked_incomplete=!gaps.is_empty();
+            if !st.liked_incomplete { st.sync_revision=new_rev; }
+            st.liked_cache=st.liked.iter().filter(|t|t.available).cloned().collect();
+            st.liked_gaps=gaps;
             st.likes_revision += 1;
             st.liked_loading = false;
             ev(LibraryEvent::LikesChanged);
@@ -313,6 +478,7 @@ impl LibraryService {
                     me.with_account(epoch, |st, ev| {
                         if st.deleted_playlists.contains(&key) { return; }
                         ev(LibraryEvent::PlaylistTracks { key, change: ListChange::Loading(false) });
+                        if hidden_by_server(&e){hide_unsupported_playlist(st,ev,key);}
                         Self::set_error_locked(st, &me.events, &format!("Не удалось загрузить плейлист: {}", short_reason(&e)));
                     });
                 }
@@ -322,14 +488,20 @@ impl LibraryService {
 
     async fn fetch_playlist_tracks(client: &YmClient, key: PlaylistKey) -> Result<Vec<TrackItem>, ApiError> {
         let mut playlist = client.users_playlist(key.uid, key.kind).await?;
+        require_ordinary(&playlist,key)?;
         let empty = playlist.tracks.as_ref().is_none_or(Vec::is_empty);
         if empty && playlist.track_count.unwrap_or(0) > 0 {
             // fetch_tracks_async: тот же плейлист от имени владельца
             let owner = playlist.owner.as_ref().and_then(|o| o.uid).unwrap_or(key.uid);
+            if owner!=key.uid{return Err(ApiError::Decode("Сервер вернул другого владельца плейлиста".into()));}
             playlist = client.users_playlist(owner, key.kind).await?;
+            require_ordinary(&playlist,key)?;
         }
         let shorts = playlist.tracks.unwrap_or_default();
-        let missing: Vec<String> = shorts.iter().filter(|s| s.track.is_none()).map(TrackShort::full_id).collect();
+        let missing:Vec<String>=shorts.iter().filter_map(|s|{
+            let id=legacy_liked_ref(s)?;
+            s.track.as_ref().and_then(|t|TrackItem::from_identity(t,bare_id(&id),id.split_once(':').map(|(_,a)|a))).is_none().then_some(id)
+        }).collect();
         let mut fetched = Vec::with_capacity(missing.len());
         for chunk in missing.chunks(CHUNK) {
             fetched.extend(client.tracks(chunk).await?);
@@ -355,6 +527,21 @@ impl LibraryService {
         lock(&self.state).liked.clone()
     }
 
+    pub fn liked_total(&self) -> usize { lock(&self.state).liked_refs.len() }
+
+    /// Only surfaced on Likes, not as a global library or playlist error.
+    pub fn liked_notice(&self) -> Option<String> {
+        let st=lock(&self.state);
+        if st.liked_gaps.is_empty() { return None; }
+        let count=|kind| st.liked_gaps.values().filter(|&&gap|gap==kind).count();
+        let mut parts=Vec::new();
+        for (kind,label) in [(LikedGap::Unavailable,"Недоступно"),(LikedGap::Missing,"Не удалось загрузить"),(LikedGap::Cached,"Не удалось обновить")] {
+            let n=count(kind);
+            if n>0 {parts.push(format!("{label}: {n}"));}
+        }
+        Some(parts.join(" · "))
+    }
+
     pub fn playlists(&self) -> Vec<PlaylistItem> {
         lock(&self.state).playlists.clone()
     }
@@ -374,23 +561,35 @@ impl LibraryService {
 
     pub fn toggle_like(&self, track: TrackItem) {
         let Some((client, account)) = self.auth.session() else { return };
-        if track.track_id.is_empty() {
+        if ym_api::items::catalog_identity(&track).is_none() {
             return;
         }
         let Some(me) = self.me.upgrade() else { return };
         let Some(epoch) = self.epoch_for(account.uid) else { return };
         self.likes_work.run(async move {
             let mut liked = false;
+            let mut target=track.full_id();
+            let mut prior=None;
             if !me.with_account(epoch, |st, _| {
                 liked = !st.liked_ids.contains(bare_id(&track.track_id));
+                if !liked {
+                    let refs:Vec<_>=st.liked_refs.iter().filter(|id|bare_id(id)==bare_id(&track.track_id)).cloned().collect();
+                    // A rendered row may represent a different available album.
+                    // Never send that substitute album as the original like.
+                    target=if refs.is_empty(){bare_id(&track.track_id).to_owned()}else{refs.join(",")};
+                }
+                prior=Some((st.liked.clone(),st.liked_ids.clone(),st.liked_refs.clone(),st.liked_cache.clone(),st.sync_revision,st.liked_incomplete,st.liked_gaps.clone()));
                 me.apply_like(st, &track, liked);
             }) { return; }
-            let full_id = track.full_id();
-            let result = if liked { client.users_likes_tracks_add(account.uid, &full_id).await }
-                else { client.users_likes_tracks_remove(account.uid, &full_id).await };
+            let result = if liked { client.users_likes_tracks_add(account.uid, &target).await }
+                else { client.users_likes_tracks_remove(account.uid, &target).await };
             me.with_account(epoch, |st, ev| match result {
                 Err(e) => {
-                    me.apply_like(st, &track, !liked);
+                    if let Some((rows,ids,refs,cache,rev,incomplete,gaps))=prior {
+                        st.liked=rows;st.liked_ids=ids;st.liked_refs=refs;st.liked_cache=cache;
+                        st.sync_revision=rev;st.liked_incomplete=incomplete;st.liked_gaps=gaps;st.likes_revision+=1;
+                        ev(LibraryEvent::Liked(ListChange::Reset(st.liked.clone())));ev(LibraryEvent::LikesChanged);
+                    }
                     let action = if liked { "поставить" } else { "снять" };
                     let text = format!("Не удалось {action} лайк: {}", short_reason(&e));
                     Self::set_error_locked(st, &me.events, &text);
@@ -403,7 +602,7 @@ impl LibraryService {
 
     pub fn dislike(&self, track: TrackItem) {
         let Some((client, account)) = self.auth.session() else { return };
-        if track.track_id.is_empty() { return; }
+        if track.track_id.is_empty() || track.track_id.starts_with("offline-") { return; }
         let Some(me) = self.me.upgrade() else { return };
         let Some(epoch) = self.epoch_for(account.uid) else { return };
         self.likes_work.run(async move {
@@ -429,7 +628,7 @@ impl LibraryService {
     /// если модель этого плейлиста загружена — PlaylistTracks Insert{at:0}. Ошибка: error_text + Notice «Не удалось добавить трек: <e>».
     pub fn add_to_playlist(&self, track: TrackItem, key: PlaylistKey) -> Option<PlaylistResult> {
         let Some((client, account)) = self.auth.session() else { return None };
-        if track.track_id.is_empty() || track.blocked() || !self.can_edit_playlist(key) {
+        if ym_api::items::catalog_identity(&track).is_none_or(|(_,album)|album.is_none()) || track.blocked() || !self.can_edit_playlist(key) {
             return None;
         }
         let Some(me) = self.me.upgrade() else { return None };
@@ -438,9 +637,9 @@ impl LibraryService {
         self.playlists_work.run(async move {
             let mut allowed = false;
             if !me.with_account(epoch, |st, _| {
-                allowed = deletable_title(st, account.uid, key).is_some();
+                allowed = editable(st, account.uid, key);
             }) || !allowed { return; }
-            match Self::insert_track(&client, key, None, &track).await {
+            match Self::verify_and_insert(&client,key,account.uid,&track).await {
                 Ok(playlist) => {
                     me.track_added(epoch, key, &playlist, track);
                     let _ = done.send(Ok(()));
@@ -448,6 +647,7 @@ impl LibraryService {
                 Err(e) => {
                     let text = format!("Не удалось добавить трек: {}", short_reason(&e));
                     me.with_account(epoch, |st, ev| {
+                        if hidden_by_server(&e){hide_unsupported_playlist(st,ev,key);}
                         Self::set_error_locked(st, &me.events, &text);
                         ev(LibraryEvent::Notice(text.clone()));
                     });
@@ -461,22 +661,22 @@ impl LibraryService {
     pub fn can_edit_playlist(&self, key: PlaylistKey) -> bool {
         self.auth.account().is_some_and(|account| {
             let st = lock(&self.state);
-            st.owner == Some(account.uid) && deletable_title(&st, account.uid, key).is_some()
+            st.owner == Some(account.uid) && editable(&st, account.uid, key)
         })
     }
 
     pub fn remove_from_playlist(&self, track: TrackItem, key: PlaylistKey, occurrence: usize) -> Option<PlaylistResult> {
         let Some((client, account)) = self.auth.session() else { return None };
-        if track.track_id.is_empty() || !self.can_edit_playlist(key) { return None; }
+        if ym_api::items::catalog_identity(&track).is_none() || !self.can_edit_playlist(key) { return None; }
         let Some(me) = self.me.upgrade() else { return None };
         let Some(epoch) = self.epoch_for(account.uid) else { return None };
         let (done, result) = std::sync::mpsc::channel();
         self.playlists_work.run(async move {
             let mut allowed = false;
             if !me.with_account(epoch, |st, _| {
-                allowed = deletable_title(st, account.uid, key).is_some();
+                allowed = editable(st, account.uid, key);
             }) || !allowed { return; }
-            match Self::remove_track(&client, key, &track, occurrence).await {
+            match Self::remove_track_as(&client, key, &track, occurrence,account.uid).await {
                 Ok(playlist) => {
                     me.with_account(epoch, |st, ev| {
                         if let Some(item) = st.playlists.iter_mut().find(|p| p.uid == key.uid && p.kind == key.kind) {
@@ -498,6 +698,7 @@ impl LibraryService {
                 Err(e) => {
                     let text = format!("Не удалось удалить трек: {}", short_reason(&e));
                     me.with_account(epoch, |st, ev| {
+                        if hidden_by_server(&e){hide_unsupported_playlist(st,ev,key);}
                         Self::set_error_locked(st, &me.events, &text);
                         ev(LibraryEvent::Notice(text.clone()));
                     });
@@ -508,11 +709,18 @@ impl LibraryService {
         Some(result)
     }
 
+    #[cfg(test)]
     async fn remove_track(client: &YmClient, key: PlaylistKey, track: &TrackItem, occurrence: usize) -> Result<Playlist, ApiError> {
+        Self::remove_track_as(client,key,track,occurrence,key.uid).await
+    }
+
+    async fn remove_track_as(client: &YmClient,key:PlaylistKey,track:&TrackItem,occurrence:usize,uid:i64)->Result<Playlist,ApiError> {
         // The API deletes positions, not IDs. Re-read the current revision and resolve
         // the exact track again on conflict; never delete from a stale UI index.
+        if uid!=key.uid||key.kind<=0||key.kind==3{return Err(ApiError::Decode("Можно изменять только собственные обычные плейлисты".into()));}
         for retry in 0..=1 {
             let playlist = client.users_playlist(key.uid, key.kind).await?;
+            require_ordinary(&playlist,key)?;
             let revision = playlist.revision.ok_or_else(|| ApiError::Decode("Нет ревизии плейлиста".into()))?;
             let index = playlist.tracks.as_deref().and_then(|items| playlist_track_index(items, track, occurrence))
                 .ok_or_else(|| ApiError::NotFound("Трек не найден в актуальном плейлисте".into()))? as i64;
@@ -525,7 +733,7 @@ impl LibraryService {
     }
 
     pub fn can_delete_playlist(&self, key: PlaylistKey) -> bool {
-        self.can_edit_playlist(key)
+        self.auth.account().is_some_and(|account| { let st=lock(&self.state); st.owner==Some(account.uid) && deletable_title(&st,account.uid,key).is_some() })
     }
 
     pub fn can_create_playlist(&self, owner: i64) -> bool {
@@ -546,7 +754,11 @@ impl LibraryService {
         let (done, result) = std::sync::mpsc::channel();
         self.playlists_work.run(async move {
             if !me.with_account(epoch, |_, _| {}) { return; }
-            let result = client.users_playlists_delete(key.uid, key.kind).await;
+            let result=match client.users_playlist(key.uid,key.kind).await.and_then(|p|require_ordinary(&p,key)){
+                Ok(()) if me.with_account(epoch,|_,_|{})=>client.users_playlists_delete(key.uid,key.kind).await,
+                Ok(())=>return,
+                Err(e)=>Err(e),
+            };
             me.with_account(epoch, |st, ev| {
                 st.deleting_playlists.remove(&key);
                 match result {
@@ -563,6 +775,7 @@ impl LibraryService {
                     }
                     Err(e) => {
                         let text = format!("Не удалось удалить плейлист: {}", short_reason(&e));
+                        if hidden_by_server(&e){hide_unsupported_playlist(st,ev,key);}
                         Self::set_error_locked(st, &me.events, &text);
                         ev(LibraryEvent::Notice(text.clone()));
                         let _ = done.send(Err(text));
@@ -577,7 +790,7 @@ impl LibraryService {
     /// Затем перечитать список плейлистов. Notice «Плейлист «<title>» создан» (/«…» и трек добавлен).
     pub fn create_playlist(&self, owner: i64, title: String, track: Option<TrackItem>) -> Option<PlaylistResult> {
         let title = title.trim().to_owned();
-        if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) || track.as_ref().is_some_and(|t| t.track_id.is_empty() || t.blocked()) {
+        if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) || track.as_ref().is_some_and(|t| ym_api::items::catalog_identity(t).is_none_or(|(_,album)|album.is_none()) || t.blocked()) {
             return None;
         }
         let Some((client, account)) = self.auth.session() else { return None };
@@ -599,6 +812,9 @@ impl LibraryService {
                     return;
                 }
             };
+            if created.is_collective()||created.owner_uid().is_some_and(|uid|uid!=account.uid){
+                let _=done.send(Err("Сервер не подтвердил обычный собственный плейлист".into()));return;
+            }
             let name = created.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| title.clone());
             let mut notice = format!("Плейлист «{name}» создан");
             let mut item = PlaylistItem::from_playlist(&created);
@@ -635,9 +851,17 @@ impl LibraryService {
                 }
             });
             match client.users_playlists_list(account.uid).await {
-                Ok(list) => {
-                    let items: Vec<PlaylistItem> = list.iter().map(PlaylistItem::from_playlist).collect();
+                Ok(mut list) => {
+                    // Creating a playlist must not drop previously liked ordinary playlists.
+                    if let Ok(more)=client.favorite_playlists(account.uid).await{list.extend(more);}
+                    let hidden=collective_keys(&list);
+                    let items=ordinary_playlist_items(&list);
                     me.with_account(epoch, |st, ev| {
+                        for key in hidden {
+                            if st.playlist_tracks.remove(&key).is_some()||st.playlists.iter().any(|p|p.uid==key.uid&&p.kind==key.kind){
+                                ev(LibraryEvent::PlaylistHidden(key));
+                            }
+                        }
                         st.playlists = items.into_iter().filter(|p| !st.deleted_playlists.contains(&PlaylistKey { uid: p.uid, kind: p.kind })).collect();
                         ev(LibraryEvent::Playlists(ListChange::Reset(st.playlists.clone())));
                     });
@@ -650,6 +874,16 @@ impl LibraryService {
         Some(result)
     }
 
+    async fn verify_and_insert(client:&YmClient,key:PlaylistKey,uid:i64,track:&TrackItem)->Result<Playlist,ApiError> {
+        if uid!=key.uid||key.kind<=0||key.kind==3{return Err(ApiError::Decode("Можно изменять только собственные обычные плейлисты".into()));}
+        Self::insert_track(client,key,None,track).await
+    }
+
+    async fn ordinary_revision(client:&YmClient,key:PlaylistKey)->Result<i64,ApiError>{
+        let playlist=client.users_playlist(key.uid,key.kind).await?;
+        require_ordinary(&playlist,key)?;
+        playlist.revision.ok_or_else(||ApiError::Decode("Нет ревизии плейлиста".into()))
+    }
     /// Вставка в начало с одним повтором при устаревшей ревизии.
     async fn insert_track(
         client: &YmClient,
@@ -657,19 +891,21 @@ impl LibraryService {
         revision: Option<i64>,
         track: &TrackItem,
     ) -> Result<Playlist, ApiError> {
+        let (track_id,album_id)=ym_api::items::catalog_identity(track).and_then(|(id,album)|Some((id,album?)))
+            .ok_or_else(||ApiError::Decode("Нет точного ID трека и альбома".into()))?;
         let mut revision = match revision {
             Some(r) => r,
-            None => client.users_playlist(key.uid, key.kind).await?.revision.unwrap_or(0),
+            None => Self::ordinary_revision(client,key).await?,
         };
         let mut retried = false;
         loop {
             let result = client
-                .users_playlists_insert_track(key.uid, key.kind, revision, 0, &track.track_id, &track.album_id)
+                .users_playlists_insert_track(key.uid, key.kind, revision, 0, track_id, album_id)
                 .await;
             match result {
                 Err(e) if !retried && is_stale_revision(&e) => {
                     retried = true;
-                    revision = client.users_playlist(key.uid, key.kind).await?.revision.unwrap_or(0);
+                    revision = Self::ordinary_revision(client,key).await?;
                 }
                 other => return other,
             }
@@ -750,7 +986,8 @@ impl LibraryService {
     /// Выполнить `f` над состоянием, если поколение не сменилось (вход/выход); false — ответ устарел.
     fn with_current(&self, epoch: u64, f: impl FnOnce(&mut State, &dyn Fn(LibraryEvent))) -> bool {
         let mut st = lock(&self.state);
-        if st.generation != epoch || st.owner != self.auth.account().map(|a| a.uid) {
+        if st.generation != epoch || st.owner != self.auth.account().map(|a| a.uid)
+            || st.auth_client.as_ref().is_some_and(|old| !self.auth.client().is_some_and(|new|old.same_session(&new))) {
             return false;
         }
         f(&mut st, &|e| self.emit(e));
@@ -764,7 +1001,8 @@ impl LibraryService {
 
     fn with_account(&self, epoch: u64, f: impl FnOnce(&mut State, &dyn Fn(LibraryEvent))) -> bool {
         let mut st = lock(&self.state);
-        if st.account_epoch != epoch || st.owner.is_none() || st.owner != self.auth.account().map(|a| a.uid) {
+        if st.account_epoch != epoch || st.owner.is_none() || st.owner != self.auth.account().map(|a| a.uid)
+            || st.auth_client.as_ref().is_some_and(|old| !self.auth.client().is_some_and(|new|old.same_session(&new))) {
             return false;
         }
         f(&mut st, &|e| self.emit(e));
@@ -772,20 +1010,23 @@ impl LibraryService {
     }
 
     fn apply_like(&self, st: &mut State, track: &TrackItem, liked: bool) {
-        let id = track.track_id.clone();
-        let row = st.liked.iter().position(|t| t.track_id == id);
+        st.sync_revision=None;
+        let id=bare_id(&track.track_id);
+        st.liked_refs.retain(|r|bare_id(r)!=id);
+        st.liked_gaps.retain(|r,_|bare_id(r)!=id);
+        st.liked_cache.retain(|t|bare_id(&t.track_id)!=id);
         if liked {
-            st.liked_ids.insert(bare_id(&id).to_owned());
-            if row.is_none() {
-                st.liked.insert(0, track.clone());
+            st.liked_ids.insert(id.to_owned());
+            st.liked_refs.insert(0,track.full_id());
+            st.liked_cache.insert(0,track.clone());
+            if !st.liked.iter().any(|t|bare_id(&t.track_id)==id){
+                st.liked.insert(0,track.clone());
                 self.emit(LibraryEvent::Liked(ListChange::Insert { at: 0, items: vec![track.clone()] }));
             }
         } else {
-            st.liked_ids.remove(bare_id(&id));
-            if let Some(at) = row {
-                st.liked.remove(at);
-                self.emit(LibraryEvent::Liked(ListChange::Remove { at, count: 1 }));
-            }
+            st.liked_ids.remove(id);
+            st.liked.retain(|t|bare_id(&t.track_id)!=id);
+            self.emit(LibraryEvent::Liked(ListChange::Reset(st.liked.clone())));
         }
         st.likes_revision += 1;
         self.emit(LibraryEvent::LikesChanged);
@@ -793,7 +1034,8 @@ impl LibraryService {
 
     fn failed(&self, epoch: u64, error: &ApiError, likes: bool) {
         let mut st = lock(&self.state);
-        if st.generation != epoch || st.owner != self.auth.account().map(|a| a.uid) {
+        if st.generation != epoch || st.owner != self.auth.account().map(|a| a.uid)
+            || st.auth_client.as_ref().is_some_and(|old| !self.auth.client().is_some_and(|new|old.same_session(&new))) {
             return;
         }
         if !likes && st.playlists_loading {
@@ -812,6 +1054,12 @@ impl LibraryService {
         st.generation += 1;
         st.account_epoch += 1;
         st.owner = None;
+        st.auth_client=None;
+        st.sync_revision=None;
+        st.liked_incomplete=false;
+        st.liked_cache.clear();
+        st.liked_refs.clear();
+        st.liked_gaps.clear();
         st.playlists.clear();
         st.deleting_playlists.clear();
         st.deleted_playlists.clear();
@@ -929,10 +1177,10 @@ mod tests {
         let (first, stream) = request(&listener).await;
         assert!(first.contains("/users/12/likes/tracks/add-multiple"));
         assert!(lib.is_liked("42"));
-        respond(stream, true).await;
+        respond_json(stream,"200 OK",r#"{"result":{"revision":8}}"#).await;
         let (second, stream) = request(&listener).await;
         assert!(second.contains("/users/12/likes/tracks/remove"));
-        respond(stream, true).await;
+        respond_json(stream,"200 OK",r#"{"result":{"revision":9}}"#).await;
         drain(&lib.likes_work).await;
         assert!(!lib.is_liked("42"));
     }
@@ -958,6 +1206,9 @@ mod tests {
         lock(&lib.state).playlists.push(PlaylistItem { uid: key.uid, kind: key.kind, ..Default::default() });
         lib.delete_playlist(key);
         lib.delete_playlist(key);
+        let (line, stream) = request(&listener).await;
+        assert!(line.contains("GET /users/12/playlists/1100"));
+        respond_json(stream,"200 OK",r#"{"result":{"uid":12,"kind":1100,"collective":false}}"#).await;
         let (line, stream) = request(&listener).await;
         assert!(line.contains("POST /users/12/playlists/1100/delete"));
         assert_eq!(lib.playlists().len(), 1);
@@ -1010,6 +1261,171 @@ mod tests {
         assert!(lib.create_playlist(99, "Other account".into(), None).is_none());
         drain(&lib.playlists_work).await;
         assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn collection_sync_revision_and_snapshot_commit_together() {
+        let (lib,listener)=local_service().await;
+        let client=lib.auth.client().unwrap();let svc=lib.clone();let c=client.clone();
+        let task=tokio::spawn(async move{svc.load_liked(&c,12,0).await});
+        let (first,body,socket)=request_body(&listener).await;assert!(first.contains("POST /collection/sync"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),serde_json::json!({"likedTracks":{"allValuesRequired":true}}));
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":8},"values":{"liked":[{"trackId":"42","albumId":"21"}],"disliked":[]}}}}}"#).await;
+        assert_eq!(lock(&lib.state).sync_revision,None);
+        let (first,socket)=request(&listener).await;assert!(first.contains("POST /tracks"));
+        respond_json(socket,"200 OK",r#"{"result":[{"id":"42","title":"Fixture","albums":[{"id":"99","title":"Wrong"},{"id":"21","title":"Expected"}]}]}"#).await;
+        task.await.unwrap().unwrap();assert_eq!(lock(&lib.state).sync_revision,Some(8));assert_eq!(lib.liked()[0].album,"Expected");
+        let svc=lib.clone();let c=client.clone();let task=tokio::spawn(async move{svc.load_liked(&c,12,0).await});
+        let (_,body,socket)=request_body(&listener).await;assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),serde_json::json!({"likedTracks":{"revision":8}}));
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":8}}}}}"#).await;
+        task.await.unwrap().unwrap();assert_eq!(lib.liked()[0].full_id(),"42:21");
+        let svc=lib.clone();let task=tokio::spawn(async move{svc.load_liked(&client,12,0).await});
+        let (_,socket)=request(&listener).await;respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":9}}}}}"#).await;
+        let (line,socket)=request(&listener).await;assert!(line.contains("GET /users/12/likes/tracks"));respond_json(socket,"200 OK",r#"{"result":{"library":{}}}"#).await;
+        assert!(task.await.unwrap().is_err());assert_eq!(lock(&lib.state).sync_revision,Some(8));assert_eq!(lib.liked()[0].full_id(),"42:21");
+    }
+
+    #[tokio::test]
+    async fn liked_hydration_reorders_matches_albums_and_keeps_partial_snapshot_retryable() {
+        let (lib,listener)=local_service().await;
+        let client=lib.auth.client().unwrap();let svc=lib.clone();let c=client.clone();
+        let task=tokio::spawn(async move{svc.load_liked(&c,12,0).await});
+        let (_,_,socket)=request_body(&listener).await;
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":8},"values":{"liked":[{"trackId":"42","albumId":"21"},{"trackId":"42","albumId":"99"},{"trackId":"17","albumId":"7"}],"disliked":[]}}}}}"#).await;
+        let (line,socket)=request(&listener).await;assert!(line.contains("POST /tracks"));
+        respond_json(socket,"200 OK",r#"{"result":[{"id":"17","title":"B","albums":[{"id":"7"}]},{"id":"42","title":"A","albums":[{"id":"99","title":"Second"},{"id":"21","title":"First"}]}]}"#).await;
+        task.await.unwrap().unwrap();assert_eq!(lib.liked().iter().map(TrackItem::full_id).collect::<Vec<_>>(),["42:21","42:99","17:7"]);
+        assert_eq!(lock(&lib.state).sync_revision,Some(8));
+        let svc=lib.clone();let c=client.clone();let task=tokio::spawn(async move{svc.load_liked(&c,12,0).await});
+        let (_,_,socket)=request_body(&listener).await;
+        // 17 removed; 42 only an alternate actual album; 18 omitted entirely.
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":9},"values":{"liked":[{"trackId":"42","albumId":"21"},{"trackId":"18","albumId":"8"}],"disliked":[]}}}}}"#).await;
+        let (_,socket)=request(&listener).await;
+        respond_json(socket,"200 OK",r#"{"result":[{"id":"42","title":"A actual","albums":[{"id":"77"}]}]}"#).await;
+        let (_,body,socket)=request_body(&listener).await;assert!(body.contains("track-ids=42%2C18"));
+        respond_json(socket,"200 OK",r#"{"result":[]}"#).await;
+        task.await.unwrap().unwrap();{
+            let st=lock(&lib.state);assert_eq!(st.sync_revision,Some(8));assert!(st.liked_incomplete);assert_eq!(st.liked_refs,["42:21","18:8"]);assert!(st.liked_ids.contains("18")&&!st.liked_ids.contains("17"));assert_eq!(st.liked[0].full_id(),"42:21");assert_eq!(st.liked.len(),1);
+        }
+        // Unlike the retained exact model uses the original liked reference.
+        lib.toggle_like(lib.liked()[0].clone());
+        let (line,body,socket)=request_body(&listener).await;assert!(line.contains("/remove"));assert!(body.contains("42%3A21"));assert!(!body.contains("42%3A77"));
+        respond_json(socket,"200 OK",r#"{"result":{"revision":10}}"#).await;drain(&lib.likes_work).await;assert!(!lib.is_liked("42"));
+        let svc=lib.clone();let task=tokio::spawn(async move{svc.load_liked(&client,12,0).await});
+        let (_,body,socket)=request_body(&listener).await;assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),serde_json::json!({"likedTracks":{"allValuesRequired":true}}));
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":10},"values":{"liked":[],"disliked":[]}}}}}"#).await;
+        task.await.unwrap().unwrap();let st=lock(&lib.state);assert_eq!(st.sync_revision,Some(10));assert!(st.liked.is_empty()&&st.liked_cache.is_empty()&&!st.liked_incomplete);
+    }
+
+    #[tokio::test]
+    async fn liked_150_counts_only_exact_unavailability_and_keeps_order() {
+        use serde_json::json;
+        let (lib,listener)=local_service().await;
+        let svc=lib.clone(); let client=lib.auth.client().unwrap();
+        let task=tokio::spawn(async move{svc.load_liked(&client,12,0).await});
+        let (line,_,socket)=request_body(&listener).await;
+        assert!(line.contains(" /collection/sync "));
+        let likes=(1..=150).map(|id|json!({"trackId":id,"albumId":11})).collect::<Vec<_>>();
+        let snapshot=json!({"result":{"values":{"likedTracks":{"info":{"revision":9},"values":{"liked":likes,"disliked":[]}}}}});
+        respond_json(socket,"200 OK",&snapshot.to_string()).await;
+        let (line,_,socket)=request_body(&listener).await;assert!(line.contains(" /tracks "));
+        let mut rows=(1..=142).rev().map(|id|json!({"id":id,"title":"Fixture","albums":[{"id":11}]})).collect::<Vec<_>>();
+        for id in [144,145]{rows.push(json!({"id":id,"title":"Known unavailable","available":false,"albums":[{"id":11}]}));}
+        rows.extend([json!({"id":"146:11","available":false}), json!({"id":"147:22","available":false}),
+                     json!({"id":"148:22","title":"Wrong edition","albums":[{"id":11}]}),json!(null)]);
+        respond_json(socket,"200 OK",&json!({"result":rows}).to_string()).await;
+        let (line,body,socket)=request_body(&listener).await;
+        assert!(line.contains(" /tracks "));assert!(body.contains("track-ids=143%2C147%2C148%2C149%2C150"));
+        respond_json(socket,"200 OK",r#"{"result":[{"id":"143:11","title":"Recovered"}]}"#).await;
+        task.await.unwrap().unwrap();
+        let rows=lib.liked();
+        assert_eq!(rows.iter().filter(|t|t.available).count(),143);
+        assert_eq!(rows.len(),145); assert_eq!(rows[0].track_id,"1");
+        assert_eq!(rows[142].full_id(),"143:11");assert_eq!(rows[144].title,"Known unavailable");
+        assert!(!rows[144].available); assert!(lib.is_liked("150"));
+        assert_eq!(lib.liked_total(),150);
+        assert_eq!(lib.liked_notice().as_deref(),Some("Недоступно: 3 · Не удалось загрузить: 4"));
+        assert!(lib.error_text().is_empty());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50),listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_liked_batch_retries_the_original_references_once() {
+        let (lib,listener)=local_service().await;
+        let svc=lib.clone(); let client=lib.auth.client().unwrap();
+        let task=tokio::spawn(async move{svc.load_liked(&client,12,0).await});
+        let (_,_,socket)=request_body(&listener).await;
+        respond_json(socket,"200 OK",r#"{"result":{"values":{"likedTracks":{"info":{"revision":9},"values":{"liked":[{"trackId":12,"albumId":1}],"disliked":[]}}}}}"#).await;
+        // An invalid envelope simulates a failed lookup, not a negative availability flag.
+        for i in 0..2 {
+            let (line,body,socket)=request_body(&listener).await;
+            assert!(line.contains(" /tracks ")); assert!(body.contains("track-ids=12%3A1"));
+            let body=if i==0 {r#"{"result":{}}"#} else {r#"{"result":[{"id":"12:1","title":"Recovered"}]}"#};
+            respond_json(socket,"200 OK",body).await;
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(lib.liked()[0].full_id(),"12:1");assert!(lib.liked_notice().is_none());
+        assert_eq!(lock(&lib.state).sync_revision,Some(9));
+    }
+
+    #[test]
+    fn liked_identity_does_not_invent_editions_or_album_actions() {
+        let model=|v:serde_json::Value| serde_json::from_value::<ym_api::models::Track>(v).unwrap();
+        let bad_album=model(serde_json::json!({"id":"42","title":"Fixture","albums":[{"id":"unknown","title":"Bad album"}]}));
+        let LikedMetadata::Playable(t)=liked_metadata("42",&[bad_album]) else {panic!()};
+        assert_eq!(t.full_id(),"42"); assert!(t.album_id.is_empty() && t.album.is_empty());
+        let other=model(serde_json::json!({"id":"42:99","title":"Wrong edition","available":false}));
+        assert!(matches!(liked_metadata("42",&[other.clone()]),LikedMetadata::Missing));
+        assert!(matches!(liked_metadata("42:21",&[other]),LikedMetadata::Missing));
+    }
+
+    #[test]
+    fn legacy_liked_refs_normalize_composite_without_inventing_album() {
+        for (json,expected) in [(r#"{"id":"42:21","albumId":"21"}"#,Some("42:21")),(r#"{"id":"42:21","albumId":"99"}"#,None),(r#"{"id":"42","albumId":"21"}"#,Some("42:21")),(r#"{"id":"42"}"#,Some("42"))] {
+            let item:TrackShort=serde_json::from_str(json).unwrap();assert_eq!(legacy_liked_ref(&item).as_deref(),expected);
+        }
+    }
+
+    #[test]
+    fn only_ordinary_playlists_are_listed_and_foreign_normal_remains_read_only(){
+        let list:Vec<Playlist>=serde_json::from_value(serde_json::json!([
+            {"uid":12,"kind":10,"title":"own"},
+            {"uid":12,"kind":11,"title":"sparse duplicate"},
+            {"uid":12,"kind":11,"collective":true,"title":"joint own"},
+            {"uid":99,"kind":12,"collective":true,"coauthors":[12],"title":"joint foreign"},
+            {"uid":12,"kind":13,"coauthors":[99],"title":"joint sparse"},
+            {"uid":99,"kind":14,"collective":false,"title":"liked public"}
+        ])).unwrap();
+        let items=ordinary_playlist_items(&list);
+        assert_eq!(items.iter().map(|p|p.title.as_str()).collect::<Vec<_>>(),["own","liked public"]);
+        let st=State{playlists:items,..Default::default()};
+        assert!(editable(&st,12,PlaylistKey{uid:12,kind:10}));
+        assert!(!editable(&st,12,PlaylistKey{uid:99,kind:14}));
+        assert!(!editable(&st,12,PlaylistKey{uid:12,kind:11}));
+    }
+
+    #[tokio::test]
+    async fn a_playlist_that_became_collective_is_never_mutated(){
+        let (lib,listener)=local_service().await;let key=PlaylistKey{uid:12,kind:15};
+        {let mut st=lock(&lib.state);st.playlists.push(PlaylistItem{uid:12,kind:15,..Default::default()});}
+        let track=TrackItem{track_id:"42".into(),album_id:"21".into(),..Default::default()};
+        let add=lib.add_to_playlist(track.clone(),key).unwrap();
+        let (line,socket)=request(&listener).await;assert!(line.contains("GET /users/12/playlists/15"));
+        respond_json(socket,"200 OK",r#"{"result":{"uid":12,"kind":15,"collective":true,"revision":3}}"#).await;
+        drain(&lib.playlists_work).await;assert!(add.recv().unwrap().is_err());
+        assert!(!lib.can_edit_playlist(key)&&lib.playlists().is_empty());
+        lock(&lib.state).playlists.push(PlaylistItem{uid:12,kind:15,..Default::default()});
+        let remove=lib.remove_from_playlist(track,key,0).unwrap();
+        let (line,socket)=request(&listener).await;assert!(line.contains("GET /users/12/playlists/15"));
+        respond_json(socket,"200 OK",r#"{"result":{"uid":12,"kind":15,"coauthors":[99],"revision":3}}"#).await;
+        drain(&lib.playlists_work).await;assert!(remove.recv().unwrap().is_err());
+        assert!(lib.playlists().is_empty());
+        lock(&lib.state).playlists.push(PlaylistItem{uid:12,kind:15,..Default::default()});
+        let delete=lib.delete_playlist(key).unwrap();
+        let (line,socket)=request(&listener).await;assert!(line.contains("GET /users/12/playlists/15"));
+        respond_json(socket,"200 OK",r#"{"result":{"uid":12,"kind":15,"collective":true}}"#).await;
+        drain(&lib.playlists_work).await;assert!(delete.recv().unwrap().is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100),listener.accept()).await.is_err());
     }
 
     #[test]

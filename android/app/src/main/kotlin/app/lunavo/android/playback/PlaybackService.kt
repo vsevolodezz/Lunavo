@@ -1,5 +1,6 @@
 package app.lunavo.android.playback
 
+import app.lunavo.android.data.PlayReporter
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -92,7 +93,8 @@ class PlaybackService : MediaSessionService() {
                 })
             }
         })
-        app.tracker = PlaybackTracker(player, listOf(app.reporter, app.wave))
+        val reporter = PlayReporter(app.scope, app.api, app.session, app.settings, resolver::reportable) { app.historyRevision.value++ }
+        app.tracker = PlaybackTracker(player, listOf(reporter, app.wave), resolver::reportable)
         crossfader = Crossfader(this, player, mediaSources, audio, app.settings) { app.tracker }
         permissionJob = app.scope.launch {
             var generation = app.saynex.permission.value.generation
@@ -110,13 +112,18 @@ class PlaybackService : MediaSessionService() {
                 if (resolver.hasInvalidRoutes()) recreateQueue(player, player.currentMediaItem?.let(resolver::invalid) == true)
             }
         }
-        // Signing out must not leave the authorized alternate playing under an old account.
+        // A session boundary must also stop the regular player and its crossfade tail,
+        // not only revoke the alternate source. The next account starts with an empty queue.
         accountJob = app.scope.launch {
-            var signedIn = app.session.account != null
+            val owner = PlaybackOwner(app.session.account?.uid)
             app.session.state.collect { auth ->
-                if (auth is AuthState.SignedIn) signedIn = true
-                else if (signedIn && auth is AuthState.SignedOut) {
-                    signedIn = false
+                if (owner.update((auth as? AuthState.SignedIn)?.account?.uid,auth is AuthState.SignedOut)) {
+                    crossfader?.cancel()
+                    player.pause()
+                    player.stop()
+                    player.clearMediaItems()
+                    resolver.clear()
+                    app.wave.cancelPendingPlayback()
                     app.saynex.setEnabled(false)
                 }
             }

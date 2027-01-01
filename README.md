@@ -6,14 +6,14 @@
 
 ## Скачать Lunavo
 
-| Платформа | Версия | Файл выпуска |
-|---|---|---|
-| Windows x64 | 0.5.0 | [Установщик](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-Setup.exe) · [Без установки (ZIP)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-Portable.zip) |
-| macOS 12+ | 0.5.0 | [Apple Silicon (DMG)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-macOS-arm64.dmg) · [Intel (DMG)](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo-macOS-x64.dmg) |
-| Android 13+ | 0.5.0 (34) | [APK с постоянной подписью](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo.apk) |
-| iPhone / iPad | 0.5.0 (63) | [IPA для самостоятельной подписи](https://github.com/vsevolodezz/Lunavo/releases/download/v0.5.0/Lunavo.ipa) |
+| Платформа | Файл последнего стабильного выпуска |
+|---|---|
+| Windows x64 | [Установщик](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo-Setup.exe) · [Без установки (ZIP)](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo-Portable.zip) |
+| macOS 12+ | [Apple Silicon (DMG)](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo-macOS-arm64.dmg) · [Intel (DMG)](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo-macOS-x64.dmg) |
+| Android 13+ | [APK с постоянной подписью](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo.apk) |
+| iPhone / iPad | [IPA для самостоятельной подписи](https://github.com/vsevolodezz/Lunavo/releases/latest/download/Lunavo.ipa) |
 
-[Что изменилось в 0.5.0 по сравнению с 0.4.6](docs/releases/0.5.0.md)
+[Изменения версии 0.5.1](docs/releases/0.5.1.md) · [Изменения версии 0.5.0](docs/releases/0.5.0.md)
 
 Скачивайте файлы со страницы [последнего выпуска](https://github.com/vsevolodezz/Lunavo/releases/latest). Имена файлов не меняются; номер версии указан в теге выпуска и в самом приложении.
 
